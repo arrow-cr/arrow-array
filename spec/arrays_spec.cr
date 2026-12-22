@@ -371,4 +371,173 @@ describe "Arrow Arrays & RecordBatch" do
       batch.release
     end
   end
+
+  it "implements Indexable via ArrayElements on all 7 flat arrays and SelectionVector" do
+    with_checked_pool do |pool|
+      # 1. PrimitiveArray(T)
+      pa = Arrow::Int64Array.from_nullable([10_i64, nil, 30_i64], pool: pool)
+      pa.should be_a(Indexable(Int64?))
+      pa.size.should eq(3)
+      pa.to_a.should eq([10_i64, nil, 30_i64])
+      pa.map { |v| v ? v * 2_i64 : -1_i64 }.should eq([20_i64, -1_i64, 60_i64])
+      pa.compact_map { |v| v }.should eq([10_i64, 30_i64])
+      pa[-1].should eq(30_i64)
+      pa[1_i64].should be_nil
+      pa[0_i64].should eq(10_i64)
+      pa[-2]?.should be_nil
+      pa[2]?.should eq(30_i64)
+      pa[3]?.should be_nil
+      pa[-4]?.should be_nil
+      expect_raises(Arrow::IndexOutOfBoundsError) { pa[3] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { pa[-4] }
+      pa_hash = pa.hash
+      pa.release
+      pa.hash.should eq(pa_hash)
+
+      # 2. BooleanArray
+      ba = Arrow::BooleanArray.from_nullable([true, nil, false], pool: pool)
+      ba.should be_a(Indexable(Bool?))
+      ba.size.should eq(3)
+      ba.to_a.should eq([true, nil, false])
+      ba.compact_map { |v| v }.should eq([true, false])
+      ba[-1].should eq(false)
+      ba[0_i64].should eq(true)
+      ba[1]?.should be_nil
+      ba[5]?.should be_nil
+      expect_raises(Arrow::IndexOutOfBoundsError) { ba[3] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { ba[-4] }
+      ba_hash = ba.hash
+      ba.release
+      ba.hash.should eq(ba_hash)
+
+      # 3. Decimal128Array (unscaled Int128?)
+      da = Arrow::Decimal128Array.from_nullable([100_i128, nil, -250_i128], 10, 2, pool: pool)
+      da.should be_a(Indexable(Int128?))
+      da.size.should eq(3)
+      da.to_a.should eq([100_i128, nil, -250_i128])
+      da.compact_map { |v| v }.should eq([100_i128, -250_i128])
+      da[-1].should eq(-250_i128)
+      da[0_i64].should eq(100_i128)
+      da[3]?.should be_nil
+      expect_raises(Arrow::IndexOutOfBoundsError) { da[3] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { da[-4] }
+      da_hash = da.hash
+      da.release
+      da.hash.should eq(da_hash)
+
+      # 4. IntervalArray
+      iv1 = Arrow::IntervalMonthDayNano.new(1, 2, 3_i64)
+      iv2 = Arrow::IntervalMonthDayNano.new(4, 5, 6_i64)
+      ia = Arrow::IntervalArray.from_month_day_nano([iv1, nil, iv2], pool: pool)
+      ia.should be_a(Indexable(Arrow::IntervalMonthDayNano?))
+      ia.size.should eq(3)
+      ia.to_a.should eq([iv1, nil, iv2])
+      ia.compact_map { |v| v }.should eq([iv1, iv2])
+      ia[-1].should eq(iv2)
+      ia[0_i64].should eq(iv1)
+      ia[3]?.should be_nil
+      expect_raises(Arrow::IndexOutOfBoundsError) { ia[3] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { ia[-4] }
+      ia_hash = ia.hash
+      ia.release
+      ia.hash.should eq(ia_hash)
+
+      ia_ym = Arrow::IntervalArray.from_year_month([3_i32, nil], pool: pool)
+      ia_ym[0].should eq(Arrow::IntervalMonthDayNano.new(3, 0, 0_i64))
+      ia_ym[-1].should be_nil
+      ia_ym.release
+
+      ia_dt = Arrow::IntervalArray.from_day_time([Arrow::IntervalDayTime.new(2, 50), nil], pool: pool)
+      ia_dt[0].should eq(Arrow::IntervalMonthDayNano.new(0, 2, 50_000_000_i64))
+      ia_dt[-1].should be_nil
+      ia_dt.release
+
+      # 5. NullColumnArray
+      na = Arrow::NullColumnArray.new(3)
+      na.should be_a(Indexable(Nil))
+      na.size.should eq(3)
+      na.to_a.should eq([nil, nil, nil])
+      na.map { |v| v.nil? }.should eq([true, true, true])
+      na[-1].should be_nil
+      na[2_i64].should be_nil
+      na[3]?.should be_nil
+      expect_raises(Arrow::IndexOutOfBoundsError) { na[3] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { na[-4] }
+      na_hash = na.hash
+      na.release
+      na.hash.should eq(na_hash)
+
+      # 6. Utf8ViewArray
+      ua = Arrow::Utf8ViewArray.from_nullable(["hi", nil, "long-out-of-line-string"], pool: pool)
+      ua.should be_a(Indexable(String?))
+      ua.size.should eq(3)
+      ua.to_a.should eq(["hi", nil, "long-out-of-line-string"])
+      ua.compact_map { |v| v }.should eq(["hi", "long-out-of-line-string"])
+      ua[-1].should eq("long-out-of-line-string")
+      ua[0_i64].should eq("hi")
+      ua[3]?.should be_nil
+      expect_raises(Arrow::IndexOutOfBoundsError) { ua[3] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { ua[-4] }
+      ua_hash = ua.hash
+      ua.release
+      ua.hash.should eq(ua_hash)
+
+      # 7. BinaryViewArray (must return copied Bytes surviving release)
+      long_bin = "long-binary-payload-surviving-release".to_slice.dup
+      bva = Arrow::BinaryViewArray.from_nullable([Bytes[1_u8, 2_u8], nil, long_bin], pool: pool)
+      bva.should be_a(Indexable(Bytes?))
+      bva.size.should eq(3)
+      bva.to_a.should eq([Bytes[1_u8, 2_u8], nil, long_bin])
+      bva.compact_map { |v| v }.should eq([Bytes[1_u8, 2_u8], long_bin])
+      copied = bva[-1].not_nil!
+      bva[0_i64].should eq(Bytes[1_u8, 2_u8])
+      bva[3]?.should be_nil
+      expect_raises(Arrow::IndexOutOfBoundsError) { bva[3] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { bva[-4] }
+      bva_hash = bva.hash
+      bva.release
+      bva.hash.should eq(bva_hash)
+      copied.should eq(long_bin)
+
+      # 8. SelectionVector
+      sv = Arrow::SelectionVector.from_indices([2_u32, 5_u32, 9_u32], pool: pool)
+      sv.should be_a(Indexable(UInt32))
+      sv.size.should eq(3)
+      sv.to_a.should eq([2_u32, 5_u32, 9_u32])
+      sv.map { |i| i + 1_u32 }.should eq([3_u32, 6_u32, 10_u32])
+      sv[-1].should eq(9_u32)
+      sv[1_i64].should eq(5_u32)
+      sv[2]?.should eq(9_u32)
+      sv[3]?.should be_nil
+      expect_raises(Arrow::IndexOutOfBoundsError) { sv[3] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { sv[-4] }
+      sv_hash = sv.hash
+      sv.release
+      sv.hash.should eq(sv_hash)
+    end
+  end
+
+  it "implements Comparable on IntervalDayTime and IntervalMonthDayNano" do
+    dt1 = Arrow::IntervalDayTime.new(1, 100)
+    dt2 = Arrow::IntervalDayTime.new(1, 500)
+    dt3 = Arrow::IntervalDayTime.new(2, 0)
+    dt1.should be_a(Comparable(Arrow::IntervalDayTime))
+    (dt1 < dt2).should be_true
+    (dt1 <= dt1).should be_true
+    (dt3 > dt2).should be_true
+    (dt3 >= dt3).should be_true
+    dt3.clamp(dt1..dt2).should eq(dt2)
+    dt1.clamp(dt2..dt3).should eq(dt2)
+
+    mdn1 = Arrow::IntervalMonthDayNano.new(1, 0, 10_i64)
+    mdn2 = Arrow::IntervalMonthDayNano.new(1, 2, 0_i64)
+    mdn3 = Arrow::IntervalMonthDayNano.new(2, 0, 0_i64)
+    mdn1.should be_a(Comparable(Arrow::IntervalMonthDayNano))
+    (mdn1 < mdn2).should be_true
+    (mdn1 <= mdn1).should be_true
+    (mdn3 > mdn2).should be_true
+    (mdn3 >= mdn3).should be_true
+    mdn3.clamp(mdn1..mdn2).should eq(mdn2)
+    mdn1.clamp(mdn2..mdn3).should eq(mdn2)
+  end
 end

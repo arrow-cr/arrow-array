@@ -3,6 +3,8 @@ require "./array"
 module Arrow
   # Arrow-compatible `Null` column (`DataType.null`) with zero off-GC buffer allocations.
   class NullColumnArray < ColumnArray
+    include ArrayElements(Nil)
+
     getter length : Int32
 
     def initialize(@length : Int32)
@@ -31,10 +33,8 @@ module Arrow
       true
     end
 
-    def [](index : Int32) : Nil
-      if index < 0 || index >= @length
-        raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
-      end
+    @[AlwaysInline]
+    def unsafe_fetch(index : Int) : Nil
       nil
     end
 

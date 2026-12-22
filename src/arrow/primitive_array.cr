@@ -6,6 +6,8 @@ module Arrow
   # Element buffers live off-GC in `AlignedBuffer`, allowing LLVM to
   # auto-vectorize tight `Pointer(T)` loops to NEON/AVX2 SIMD instructions.
   class PrimitiveArray(T) < ColumnArray
+    include ArrayElements(T?)
+
     getter data_type : DataType
     getter values : AlignedBuffer
     getter validity : ValidityBitmap?
@@ -122,12 +124,10 @@ module Arrow
       values_ptr[index]
     end
 
-    def [](index : Int32) : T?
-      if index < 0 || index >= @length
-        raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
-      end
-      return nil if null?(index)
-      values_ptr[index]
+    @[AlwaysInline]
+    def unsafe_fetch(index : Int) : T?
+      i = index.to_i32!
+      null?(i) ? nil : values_ptr[i]
     end
 
     def to_a : Array(T?)

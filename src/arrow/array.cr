@@ -1,4 +1,29 @@
 module Arrow
+  # Shared `Indexable(T)` mixin for flat columnar arrays and `SelectionVector`.
+  #
+  # Provides Crystal `Indexable` / `Enumerable` ergonomics (`each`, `map`,
+  # `compact_map`, `[]?`, negative indices, `Int64` indices, etc.) while
+  # preserving `Arrow::IndexOutOfBoundsError` on out-of-bounds `[]` access and
+  # reference-identity `#hash` (so hashing a released off-GC array never
+  # dereferences freed memory).
+  module ArrayElements(T)
+    include Indexable(T)
+
+    @[AlwaysInline]
+    def size : Int32
+      length
+    end
+
+    @[AlwaysInline]
+    def [](index : Int) : T
+      fetch(index) { raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{length}") }
+    end
+
+    def hash(hasher)
+      hasher.reference(self)
+    end
+  end
+
   # Base type for all off-GC columnar arrays.
   #
   # Subclasses own zero or more `AlignedBuffer`s and an optional

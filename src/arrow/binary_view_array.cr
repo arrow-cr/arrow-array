@@ -8,7 +8,13 @@ module Arrow
   # - Payloads <= 12 bytes are stored inline inside the view slot.
   # - Payloads > 12 bytes store a 4-byte prefix + `{buffer_index, buffer_offset}`
   #   pointing into off-GC `data_buffers`.
+  #
+  # Note: `Indexable` operations (`each`, `[]`, `unsafe_fetch`) copy bytes into
+  # an owned `Bytes` slice per non-null element (never returning a dangling
+  # `#raw_bytes` view). Use `#raw_bytes` or `#equals_bytes?` in hot paths.
   class BinaryViewArray < ColumnArray
+    include ArrayElements(Bytes?)
+
     getter views : AlignedBuffer
     getter data_buffers : Array(AlignedBuffer)
     getter validity : ValidityBitmap?
@@ -129,13 +135,12 @@ module Arrow
       raw_equals_bytes?(index, target)
     end
 
-    # Materializes an owned `Bytes` slice at `index` (or `nil` if null).
-    def [](index : Int32) : Bytes?
-      if index < 0 || index >= @length
-        raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
-      end
-      return nil if null?(index)
-      raw_bytes(index).dup
+    # Materializes an owned `Bytes` copy at `index` (or `nil` if null).
+    # Note: copies bytes to avoid dangling views; prefer `#raw_bytes` in hot paths.
+    @[AlwaysInline]
+    def unsafe_fetch(index : Int) : Bytes?
+      i = index.to_i32!
+      null?(i) ? nil : raw_bytes(i).dup
     end
 
     def to_a : Array(Bytes?)

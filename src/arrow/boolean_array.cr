@@ -4,6 +4,8 @@ module Arrow
   # Bit-packed columnar boolean array (`1` = true, `0` = false) with optional
   # validity bitmap for SQL three-valued logic.
   class BooleanArray < ColumnArray
+    include ArrayElements(Bool?)
+
     getter values : ValidityBitmap
     getter validity : ValidityBitmap?
     getter length : Int32
@@ -71,12 +73,10 @@ module Arrow
       @values.valid?(index)
     end
 
-    def [](index : Int32) : Bool?
-      if index < 0 || index >= @length
-        raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
-      end
-      return nil if null?(index)
-      @values.valid?(index)
+    @[AlwaysInline]
+    def unsafe_fetch(index : Int) : Bool?
+      i = index.to_i32!
+      null?(i) ? nil : @values.valid?(i)
     end
 
     # Counts rows that are both valid (non-null) and `true` in a single

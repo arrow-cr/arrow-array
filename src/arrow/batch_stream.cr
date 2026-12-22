@@ -36,6 +36,187 @@ module Arrow
         raise ex
       end
     end
+
+    # Opens a scoped `BatchCursor` implementing `Iterator(LeasedBatch)`.
+    #
+    # Each yielded `LeasedBatch` is valid only until the cursor advances to the
+    # next batch or the block exits. Advancing the cursor immediately releases
+    # the previous batch's off-GC buffers back to the `MemoryPool` before
+    # pulling the next batch, keeping peak memory bounded to a single batch.
+    # Call `LeasedBatch#take` or `LeasedBatch#retain` to take ownership of a
+    # `RecordBatch` that outlives the current iteration step.
+    #
+    # The underlying stream is guaranteed to be closed on normal exit, early
+    # exit (`break`, `first`, `any?`, `find`), or exception.
+    def with_batches(& : BatchCursor -> U) : U forall U
+      cursor = BatchCursor.new(self)
+      begin
+        yield cursor
+      ensure
+        cursor.close
+      end
+    end
+  end
+
+  # Scoped, cursor-managed borrow of a `RecordBatch` yielded by `BatchCursor`.
+  #
+  # Valid only while the parent `BatchCursor` remains on the current batch and
+  # before `BatchStream#with_batches` exits. Reading an expired or taken lease
+  # raises `Arrow::Error`.
+  #
+  # Use `#take` to transfer ownership out without bumping refcounts (expiring
+  # this lease), or `#retain` to obtain a new owned `RecordBatch` handle while
+  # keeping this lease active until the cursor advances.
+  class LeasedBatch
+    @batch : RecordBatch?
+
+    def initialize(batch : RecordBatch)
+      @batch = batch
+    end
+
+    # Returns `true` if this lease still holds an active `RecordBatch`.
+    def active? : Bool
+      !@batch.nil?
+    end
+
+    # Returns the underlying `RecordBatch` or raises `Arrow::Error` if this
+    # lease has expired or been taken.
+    def batch : RecordBatch
+      @batch || raise Error.new("LeasedBatch is no longer active (expired or taken)")
+    end
+
+    # Returns a new owned `RecordBatch` handle (incrementing refcounts).
+    # This lease remains active until the cursor advances or closes.
+    # Caller is responsible for calling `#release` on the returned batch.
+    def retain : RecordBatch
+      batch.retain
+    end
+
+    # Transfers ownership of the underlying `RecordBatch` to the caller with
+    # zero extra refcount increments. Subsequent reads on this lease will raise
+    # `Arrow::Error`. Caller is responsible for calling `#release` on the
+    # returned batch.
+    def take : RecordBatch
+      b = batch
+      @batch = nil
+      b
+    end
+
+    def schema : Schema
+      batch.schema
+    end
+
+    def columns : Array(ColumnArray)
+      batch.columns
+    end
+
+    def row_count : Int32
+      batch.row_count
+    end
+
+    def physical_row_count : Int32
+      batch.physical_row_count
+    end
+
+    def column_count : Int32
+      batch.column_count
+    end
+
+    def selection : SelectionVector?
+      batch.selection
+    end
+
+    def ops : Int8Array?
+      batch.ops
+    end
+
+    def empty? : Bool
+      batch.empty?
+    end
+
+    def filtered? : Bool
+      batch.filtered?
+    end
+
+    def changelog? : Bool
+      batch.changelog?
+    end
+
+    def [](index : Int32) : ColumnArray
+      batch[index]
+    end
+
+    def [](name : String) : ColumnArray
+      batch[name]
+    end
+
+    # Zero-copy column projection returning a new owned `RecordBatch`.
+    # Caller is responsible for calling `#release` on the returned batch.
+    def project(indices : Array(Int32)) : RecordBatch
+      batch.project(indices)
+    end
+
+    # Zero-copy logical row slice returning a new owned `RecordBatch`.
+    # Caller is responsible for calling `#release` on the returned batch.
+    def slice(offset : Int32, len : Int32) : RecordBatch
+      batch.slice(offset, len)
+    end
+
+    protected def expire : Nil
+      if b = @batch
+        @batch = nil
+        b.release
+      end
+    end
+  end
+
+  # Scoped `Iterator(LeasedBatch)` created by `BatchStream#with_batches`.
+  #
+  # Each call to `#next` expires and releases the previously yielded
+  # `LeasedBatch` BEFORE pulling the next batch from the underlying stream,
+  # enabling immediate slab recycling in `MemoryPool`.
+  class BatchCursor
+    include Iterator(LeasedBatch)
+
+    @stream : BatchStream
+    @current : LeasedBatch? = nil
+    @closed : Bool = false
+
+    def initialize(@stream : BatchStream)
+    end
+
+    def schema : Schema
+      @stream.schema
+    end
+
+    def next : LeasedBatch | Iterator::Stop
+      return stop if @closed
+      if cur = @current
+        @current = nil
+        cur.expire
+      end
+      batch = @stream.next_batch
+      unless batch
+        close
+        return stop
+      end
+      lease = LeasedBatch.new(batch)
+      @current = lease
+      lease
+    end
+
+    protected def close : Nil
+      return if @closed
+      @closed = true
+      begin
+        if cur = @current
+          @current = nil
+          cur.expire
+        end
+      ensure
+        @stream.close
+      end
+    end
   end
 
   # Owns an ordered `Array(RecordBatch)` and yields batches sequentially,

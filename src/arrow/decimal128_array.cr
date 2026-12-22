@@ -3,7 +3,13 @@ require "./array"
 module Arrow
   # Arrow-compatible fixed-width 16-byte `Decimal128(precision, scale)` array
   # backed by off-GC `Int128` elements in an `AlignedBuffer`.
+  #
+  # Elements exposed via `Indexable` (`[]`, `each`, `to_a`) are unscaled
+  # `Int128?` values; use `#format_value` / `#format_value?` for scaled decimal
+  # strings.
   class Decimal128Array < ColumnArray
+    include ArrayElements(Int128?)
+
     BYTE_WIDTH = 16
 
     # Precomputed powers of 10 from 10^0 .. 10^38 as `UInt128`.
@@ -363,12 +369,11 @@ module Arrow
       values_ptr[index]
     end
 
-    def [](index : Int32) : Int128?
-      if index < 0 || index >= @length
-        raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
-      end
-      return nil if null?(index)
-      values_ptr[index]
+    # Returns the unscaled `Int128` element at `index`, or `nil` if null.
+    @[AlwaysInline]
+    def unsafe_fetch(index : Int) : Int128?
+      i = index.to_i32!
+      null?(i) ? nil : values_ptr[i]
     end
 
     def format_value(index : Int32) : String

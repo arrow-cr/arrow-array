@@ -2,7 +2,12 @@ require "./array"
 
 module Arrow
   # Arrow 8-byte `Interval(DayTime)` payload: `{days : Int32, milliseconds : Int32}`.
+  #
+  # Ordering via `Comparable` is lexicographical (field-by-field) on
+  # `(days, milliseconds)`, NOT calendar-normalized duration.
   struct IntervalDayTime
+    include Comparable(IntervalDayTime)
+
     getter days : Int32
     getter milliseconds : Int32
 
@@ -48,7 +53,12 @@ module Arrow
   end
 
   # Arrow 16-byte `Interval(MonthDayNano)` payload: `{months : Int32, days : Int32, nanoseconds : Int64}`.
+  #
+  # Ordering via `Comparable` is lexicographical (field-by-field) on
+  # `(months, days, nanoseconds)`, NOT calendar-normalized duration.
   struct IntervalMonthDayNano
+    include Comparable(IntervalMonthDayNano)
+
     getter months : Int32
     getter days : Int32
     getter nanoseconds : Int64
@@ -110,6 +120,8 @@ module Arrow
   # - `IntervalUnit::DayTime`: 8-byte `{days : Int32, milliseconds : Int32}` (`IntervalDayTime` / `Int64`)
   # - `IntervalUnit::MonthDayNano`: 16-byte `{months : Int32, days : Int32, nanoseconds : Int64}` (`IntervalMonthDayNano`)
   class IntervalArray < ColumnArray
+    include ArrayElements(IntervalMonthDayNano?)
+
     getter data_type : DataType
     getter values : AlignedBuffer
     getter validity : ValidityBitmap?
@@ -327,16 +339,17 @@ module Arrow
     end
 
     # Unified lossless representation as `IntervalMonthDayNano?` for any interval unit.
-    def [](index : Int32) : IntervalMonthDayNano?
-      check_bounds!(index)
-      return nil if null?(index)
+    @[AlwaysInline]
+    def unsafe_fetch(index : Int) : IntervalMonthDayNano?
+      i = index.to_i32!
+      return nil if null?(i)
       case unit
       when .year_month?
-        IntervalMonthDayNano.new(year_month_ptr[index], 0_i32, 0_i64)
+        IntervalMonthDayNano.new(year_month_ptr[i], 0_i32, 0_i64)
       when .day_time?
-        day_time_ptr[index].to_month_day_nano
+        day_time_ptr[i].to_month_day_nano
       when .month_day_nano?
-        month_day_nano_ptr[index]
+        month_day_nano_ptr[i]
       end
     end
 

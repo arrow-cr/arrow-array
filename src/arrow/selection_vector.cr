@@ -6,7 +6,12 @@ module Arrow
   #
   # When attached to a `RecordBatch`, `FilterExec` produces a new batch sharing
   # the exact same column buffers while only allocating this tiny index vector.
+  #
+  # Note: `Indexable` methods (`each`, `[]`, etc.) are convenient for inspection;
+  # hot paths should use `#indices_ptr`, `#to_slice`, or `#unsafe_fetch`.
   class SelectionVector
+    include ArrayElements(UInt32)
+
     getter indices : AlignedBuffer
     getter length : Int32
 
@@ -169,8 +174,8 @@ module Arrow
     end
 
     @[AlwaysInline]
-    def [](index : Int32) : UInt32
-      indices_ptr[index]
+    def unsafe_fetch(index : Int) : UInt32
+      @indices.as_ptr(UInt32)[index.to_i32!]
     end
 
     def empty? : Bool

@@ -16,6 +16,11 @@ module Arrow
   # - Equality & ordering reject non-matching strings in a single 64-bit compare
   #   on `(length, prefix)`.
   # - Zero-copy slicing & filtering only copy/retain 16-byte views.
+  #
+  # WARNING: Default struct `==` compares raw slot fields (`length`, `prefix`,
+  # `buffer_index`, `buffer_offset`), NOT string contents across arrays or
+  # buffers. Use `Utf8ViewArray#equals_bytes?` or comparison kernels to compare
+  # string values.
   struct StringView
     INLINE_MAX_LEN = 12
 
@@ -78,7 +83,13 @@ module Arrow
   raise "StringView @prefix offset must be 4, got #{offsetof(StringView, @prefix)}" unless offsetof(StringView, @prefix) == 4
 
   # Columnar UTF-8 string array using Arrow `Utf8View` 16-byte inline/prefix views.
+  #
+  # Note: `Indexable` operations (`each`, `[]`, `unsafe_fetch`) allocate a
+  # Crystal `String` per non-null element. Use `#raw_bytes` or `#equals_bytes?`
+  # in hot paths to avoid per-row heap allocations.
   class Utf8ViewArray < ColumnArray
+    include ArrayElements(String?)
+
     getter views : AlignedBuffer
     getter data_buffers : Array(AlignedBuffer)
     getter validity : ValidityBitmap?
@@ -201,12 +212,11 @@ module Arrow
     end
 
     # Materializes a Crystal `String` at `index` (or `nil` if null).
-    def [](index : Int32) : String?
-      if index < 0 || index >= @length
-        raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
-      end
-      return nil if null?(index)
-      String.new(raw_bytes(index))
+    # Note: allocates a `String`; prefer `#raw_bytes` in hot paths.
+    @[AlwaysInline]
+    def unsafe_fetch(index : Int) : String?
+      i = index.to_i32!
+      null?(i) ? nil : String.new(raw_bytes(i))
     end
 
     def to_a : Array(String?)
