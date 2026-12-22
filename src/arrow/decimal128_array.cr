@@ -27,41 +27,100 @@ module Arrow
     end
 
     # Formats a raw `Int128` unscaled value with the given decimal `scale`.
+    # Uses a stack-allocated digit buffer for a single String heap allocation.
     def self.format_i128(val : Int128, scale : Int) : String
       neg = val < 0
       abs_u = neg ? (0_u128 &- val.to_u128!) : val.to_u128!
-      digits = abs_u.to_s
 
-      if scale == 0
-        neg ? "-#{digits}" : digits
-      elsif scale > 0
-        sc = scale.to_i32
-        String.build do |io|
-          io << '-' if neg
-          if digits.bytesize <= sc
-            io << "0."
-            (sc - digits.bytesize).times { io << '0' }
-            io << digits
-          else
-            split = digits.bytesize - sc
-            io << digits.byte_slice(0, split)
-            io << '.'
-            io << digits.byte_slice(split)
+      # Max UInt128 decimal length is 39 digits.
+      buf = uninitialized UInt8[40]
+      pos = 40
+      if abs_u == 0_u128
+        pos -= 1
+        buf[pos] = '0'.ord.to_u8
+      else
+        u = abs_u
+        while u > 0_u128
+          pos -= 1
+          buf[pos] = ('0'.ord + (u % 10_u128).to_i32).to_u8
+          u //= 10_u128
+        end
+      end
+      num_digits = 40 - pos
+      digits_ptr = buf.to_unsafe + pos
+
+      sc = scale.to_i32
+      if sc == 0
+        out_len = num_digits + (neg ? 1 : 0)
+        String.new(out_len) do |dst|
+          p = dst
+          if neg
+            p.value = '-'.ord.to_u8
+            p += 1
+          end
+          p.copy_from(digits_ptr, num_digits)
+          {out_len, out_len}
+        end
+      elsif sc > 0
+        if num_digits <= sc
+          leading_zeros = sc - num_digits
+          out_len = (neg ? 1 : 0) + 2 + sc
+          String.new(out_len) do |dst|
+            p = dst
+            if neg
+              p.value = '-'.ord.to_u8
+              p += 1
+            end
+            p[0] = '0'.ord.to_u8
+            p[1] = '.'.ord.to_u8
+            p += 2
+            leading_zeros.times do |i|
+              p[i] = '0'.ord.to_u8
+            end
+            p += leading_zeros
+            p.copy_from(digits_ptr, num_digits)
+            {out_len, out_len}
+          end
+        else
+          split = num_digits - sc
+          out_len = (neg ? 1 : 0) + num_digits + 1
+          String.new(out_len) do |dst|
+            p = dst
+            if neg
+              p.value = '-'.ord.to_u8
+              p += 1
+            end
+            p.copy_from(digits_ptr, split)
+            p += split
+            p.value = '.'.ord.to_u8
+            p += 1
+            p.copy_from(digits_ptr + split, sc)
+            {out_len, out_len}
           end
         end
       else
-        # Negative scale: multiply by 10^(-scale)
         return "0" if abs_u == 0_u128
-        String.build do |io|
-          io << '-' if neg
-          io << digits
-          (-scale.to_i32).times { io << '0' }
+        trailing_zeros = -sc
+        out_len = (neg ? 1 : 0) + num_digits + trailing_zeros
+        String.new(out_len) do |dst|
+          p = dst
+          if neg
+            p.value = '-'.ord.to_u8
+            p += 1
+          end
+          p.copy_from(digits_ptr, num_digits)
+          p += num_digits
+          trailing_zeros.times do |i|
+            p[i] = '0'.ord.to_u8
+          end
+          {out_len, out_len}
         end
       end
     end
 
     # Parses a decimal string (e.g. `"-123.45"`, `"0.005"`, `"100"`) into an
     # unscaled `Int128` validated against `precision` (1..38) and `scale`.
+    # Performs zero heap allocations on valid inputs.
     def self.parse(str : String, precision : Int, scale : Int) : Int128
       unless precision >= 1 && precision <= 38
         raise ArgumentError.new("Decimal128 precision must be in 1..38, got #{precision}")
@@ -70,101 +129,128 @@ module Arrow
         raise ArgumentError.new("Decimal128 scale must be in -38..#{precision}, got #{scale}")
       end
 
-      s = str.strip
-      raise ArgumentError.new("Invalid decimal string: #{str.inspect}") if s.empty?
+      bytes = str.to_slice
+      start_i = 0
+      end_i = bytes.size
+      while start_i < end_i && ascii_whitespace?(bytes[start_i])
+        start_i += 1
+      end
+      while end_i > start_i && ascii_whitespace?(bytes[end_i - 1])
+        end_i -= 1
+      end
+      raise ArgumentError.new("Invalid decimal string: #{str.inspect}") if start_i >= end_i
 
       neg = false
-      idx = 0
-      if s.byte_at(0) == '-'.ord
+      idx = start_i
+      first = bytes[idx]
+      if first == '-'.ord.to_u8
         neg = true
-        idx = 1
-      elsif s.byte_at(0) == '+'.ord
-        idx = 1
+        idx += 1
+      elsif first == '+'.ord.to_u8
+        idx += 1
       end
-      raise ArgumentError.new("Invalid decimal string: #{str.inspect}") if idx >= s.bytesize
+      raise ArgumentError.new("Invalid decimal string: #{str.inspect}") if idx >= end_i
 
-      int_digits = String::Builder.new
-      frac_digits = String::Builder.new
+      int_start = idx
+      int_end = idx
+      frac_start = end_i
+      frac_end = end_i
       seen_dot = false
       seen_digit = false
 
-      while idx < s.bytesize
-        b = s.byte_at(idx)
-        if b == '.'.ord
+      while idx < end_i
+        b = bytes[idx]
+        if b == '.'.ord.to_u8
           raise ArgumentError.new("Invalid decimal string (multiple decimal points): #{str.inspect}") if seen_dot
           seen_dot = true
-        elsif b >= '0'.ord && b <= '9'.ord
+          int_end = idx
+          frac_start = idx + 1
+        elsif b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8
           seen_digit = true
-          if seen_dot
-            frac_digits << b.chr
-          else
-            int_digits << b.chr
-          end
         else
           raise ArgumentError.new("Invalid decimal string: #{str.inspect}")
         end
         idx += 1
       end
+      int_end = end_i unless seen_dot
       raise ArgumentError.new("Invalid decimal string: #{str.inspect}") unless seen_digit
 
-      int_str = int_digits.to_s
-      frac_str = frac_digits.to_s
-
-      # Accumulate combined unscaled magnitude in UInt128
       sc = scale.to_i32
       max_mag = POW10_U128[precision.to_i32]
+      max_div10 = (max_mag - 1_u128) // 10_u128
+      frac_len = frac_end - frac_start
 
       mag = 0_u128
       if sc >= 0
-        if frac_str.bytesize > sc
-          # Reject non-zero excess fractional digits
-          (sc...frac_str.bytesize).each do |fi|
-            if frac_str.byte_at(fi) != '0'.ord
+        used_frac_end = frac_end
+        used_frac_len = frac_len
+        if frac_len > sc
+          fi = frac_start + sc
+          while fi < frac_end
+            if bytes[fi] != '0'.ord.to_u8
               raise CastError.new("Decimal #{str.inspect} exceeds scale #{sc}")
             end
+            fi += 1
           end
-          frac_str = frac_str.byte_slice(0, sc)
+          used_frac_end = frac_start + sc
+          used_frac_len = sc
         end
 
-        int_str.each_byte do |b|
-          d = (b - '0'.ord).to_u128
-          raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > (max_mag - 1_u128) // 10_u128
+        i = int_start
+        while i < int_end
+          d = (bytes[i] - '0'.ord.to_u8).to_u128
+          raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > max_div10
           mag = mag * 10_u128 + d
+          i += 1
         end
-        frac_str.each_byte do |b|
-          d = (b - '0'.ord).to_u128
-          raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > (max_mag - 1_u128) // 10_u128
+        i = frac_start
+        while i < used_frac_end
+          d = (bytes[i] - '0'.ord.to_u8).to_u128
+          raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > max_div10
           mag = mag * 10_u128 + d
+          i += 1
         end
-        pad = sc - frac_str.bytesize
+        pad = sc - used_frac_len
         pad.times do
-          raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > (max_mag - 1_u128) // 10_u128
+          raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > max_div10
           mag = mag * 10_u128
         end
       else
         # Negative scale: fractional part must be all zeros, and integer must be divisible by 10^(-sc)
-        frac_str.each_byte do |b|
-          raise CastError.new("Decimal #{str.inspect} has non-zero fractional digits for negative scale #{sc}") if b != '0'.ord
+        fi = frac_start
+        while fi < frac_end
+          if bytes[fi] != '0'.ord.to_u8
+            raise CastError.new("Decimal #{str.inspect} has non-zero fractional digits for negative scale #{sc}")
+          end
+          fi += 1
         end
+
         neg_sc = -sc
-        # Strip leading zeros from int_str
-        trimmed = int_str.lstrip('0')
-        if trimmed.empty?
+        nz = int_start
+        while nz < int_end && bytes[nz] == '0'.ord.to_u8
+          nz += 1
+        end
+        trimmed_len = int_end - nz
+        if trimmed_len == 0
           mag = 0_u128
         else
-          if trimmed.bytesize <= neg_sc
+          if trimmed_len <= neg_sc
             raise CastError.new("Decimal #{str.inspect} is not divisible by 10^#{neg_sc}")
           end
-          (trimmed.bytesize - neg_sc...trimmed.bytesize).each do |ii|
-            if trimmed.byte_at(ii) != '0'.ord
+          tz = int_end - neg_sc
+          while tz < int_end
+            if bytes[tz] != '0'.ord.to_u8
               raise CastError.new("Decimal #{str.inspect} is not divisible by 10^#{neg_sc}")
             end
+            tz += 1
           end
-          kept = trimmed.byte_slice(0, trimmed.bytesize - neg_sc)
-          kept.each_byte do |b|
-            d = (b - '0'.ord).to_u128
-            raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > (max_mag - 1_u128) // 10_u128
+          keep_end = int_end - neg_sc
+          i = nz
+          while i < keep_end
+            d = (bytes[i] - '0'.ord.to_u8).to_u128
+            raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > max_div10
             mag = mag * 10_u128 + d
+            i += 1
           end
         end
       end
@@ -180,6 +266,11 @@ module Arrow
       end
     end
 
+    @[AlwaysInline]
+    private def self.ascii_whitespace?(b : UInt8) : Bool
+      b == 0x20_u8 || (b >= 0x09_u8 && b <= 0x0D_u8)
+    end
+
     def self.from_values(
       items : Enumerable(Int128),
       precision : Int = 38,
@@ -190,11 +281,17 @@ module Arrow
       dt = data_type || DataType.decimal128(precision, scale)
       arr = items.is_a?(Array(Int128)) ? items : items.to_a
       len = arr.size
-      buf = AlignedBuffer.allocate(len.to_i64 * BYTE_WIDTH, pool: pool, zero: false)
-      if len > 0
-        AlignedLibC.memcpy(buf.data_ptr.as(Void*), arr.to_unsafe.as(Void*), (len.to_i64 * BYTE_WIDTH).to_u64)
+      byte_len = len.to_i64 * BYTE_WIDTH
+      buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+      begin
+        if len > 0
+          AlignedLibC.memcpy(buf.data_ptr.as(Void*), arr.to_unsafe.as(Void*), byte_len.to_u64)
+        end
+        new(buf, len, nil, dt)
+      rescue ex
+        buf.release
+        raise ex
       end
-      new(buf, len, nil, dt)
     end
 
     def self.from_nullable(
@@ -209,6 +306,7 @@ module Arrow
       len = arr.size
       buf = AlignedBuffer.allocate(len.to_i64 * BYTE_WIDTH, pool: pool, zero: true)
       vb = ValidityBitmapBuilder.new(len, pool: pool)
+      valid : ValidityBitmap? = nil
       begin
         ptr = buf.as_ptr(Int128)
         arr.each_with_index do |v, i|
@@ -219,8 +317,10 @@ module Arrow
             vb.append(true)
           end
         end
-        new(buf, len, vb.finish, dt)
+        valid = vb.finish
+        new(buf, len, valid, dt)
       rescue ex
+        valid.try(&.release)
         vb.release
         buf.release
         raise ex
@@ -236,11 +336,26 @@ module Arrow
       unless @data_type.decimal128?
         raise TypeError.new("Decimal128Array requires DataType::Decimal128, got #{@data_type}")
       end
+      raise ArgumentError.new("Negative Decimal128Array length: #{@length}") if @length < 0
+      needed_bytes = @length.to_i64 * BYTE_WIDTH
+      if @values.byte_length < needed_bytes
+        raise ArgumentError.new(
+          "Decimal128Array values buffer too small: #{@values.byte_length} bytes, need #{needed_bytes}"
+        )
+      end
+      if (v = @validity) && v.length != @length
+        raise ArgumentError.new("Decimal128Array validity length #{v.length} != length #{@length}")
+      end
     end
 
     @[AlwaysInline]
     def values_ptr : Pointer(Int128)
       @values.as_ptr(Int128)
+    end
+
+    @[AlwaysInline]
+    def to_slice : Slice(Int128)
+      @values.as_slice(Int128, @length)
     end
 
     @[AlwaysInline]
@@ -273,23 +388,41 @@ module Arrow
     end
 
     def to_a : Array(Int128?)
-      Array(Int128?).new(@length) { |i| self[i] }
+      ptr = values_ptr
+      if v = @validity
+        Array(Int128?).new(@length) { |i| v.valid?(i) ? ptr[i] : nil }
+      else
+        Array(Int128?).new(@length) { |i| ptr[i] }
+      end
     end
 
     def slice(offset : Int32, len : Int32) : Decimal128Array
-      if offset < 0 || len < 0 || offset + len > @length
-        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset + len}) out of bounds for length #{@length}")
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
+        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
       end
-      Decimal128Array.new(
-        @values.slice(offset.to_i64 * BYTE_WIDTH, len.to_i64 * BYTE_WIDTH),
-        len,
-        @validity.try(&.slice(offset, len)),
-        @data_type
-      )
+      sliced_vals = @values.slice(offset.to_i64 * BYTE_WIDTH, len.to_i64 * BYTE_WIDTH)
+      sliced_valid : ValidityBitmap? = nil
+      begin
+        sliced_valid = @validity.try(&.slice(offset, len))
+        Decimal128Array.new(sliced_vals, len, sliced_valid, @data_type)
+      rescue ex
+        sliced_valid.try(&.release)
+        sliced_vals.release
+        raise ex
+      end
     end
 
     def retain : Decimal128Array
-      Decimal128Array.new(@values.retain, @length, @validity.try(&.retain), @data_type)
+      ret_vals = @values.retain
+      ret_valid : ValidityBitmap? = nil
+      begin
+        ret_valid = @validity.try(&.retain)
+        Decimal128Array.new(ret_vals, @length, ret_valid, @data_type)
+      rescue ex
+        ret_valid.try(&.release)
+        ret_vals.release
+        raise ex
+      end
     end
 
     def release : Nil
@@ -304,7 +437,7 @@ module Arrow
     getter pool : MemoryPool
     getter data_type : DataType
 
-    @values : BufferBuilder
+    @values : TypedBufferBuilder(Int128)
     @validity : ValidityBitmapBuilder
 
     def initialize(
@@ -315,7 +448,7 @@ module Arrow
       unless @data_type.decimal128?
         raise TypeError.new("Decimal128ArrayBuilder requires DataType::Decimal128, got #{@data_type}")
       end
-      @values = BufferBuilder.new(initial_capacity.to_i64 * Decimal128Array::BYTE_WIDTH, pool: @pool)
+      @values = TypedBufferBuilder(Int128).new(initial_capacity, pool: @pool)
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
     end
 
@@ -326,13 +459,13 @@ module Arrow
       @pool : MemoryPool = MemoryPool.default,
     )
       @data_type = DataType.decimal128(precision, scale)
-      @values = BufferBuilder.new(initial_capacity.to_i64 * Decimal128Array::BYTE_WIDTH, pool: @pool)
+      @values = TypedBufferBuilder(Int128).new(initial_capacity, pool: @pool)
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
     end
 
     @[AlwaysInline]
     def append(value : Int128) : Nil
-      @values.append_value(value)
+      @values.append(value)
       @validity.append(true)
       @length += 1
     end
@@ -343,7 +476,7 @@ module Arrow
 
     @[AlwaysInline]
     def append_null : Nil
-      @values.append_value(0_i128)
+      @values.append(0_i128)
       @validity.append(false)
       @length += 1
     end
@@ -360,7 +493,16 @@ module Arrow
     def finish : Decimal128Array
       len = @length
       @length = 0
-      Decimal128Array.new(@values.finish, len, @validity.finish, @data_type)
+      vals = @values.finish
+      valid : ValidityBitmap? = nil
+      begin
+        valid = @validity.finish
+        Decimal128Array.new(vals, len, valid, @data_type)
+      rescue ex
+        valid.try(&.release)
+        vals.release
+        raise ex
+      end
     end
 
     def release : Nil

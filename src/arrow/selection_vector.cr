@@ -16,55 +16,131 @@ module Arrow
     ) : SelectionVector
       arr = items.is_a?(Array(UInt32)) ? items : items.to_a
       len = arr.size
-      buf = AlignedBuffer.allocate(len * sizeof(UInt32), pool: pool, zero: false)
-      if len > 0
-        AlignedLibC.memcpy(buf.data_ptr.as(Void*), arr.to_unsafe.as(Void*), (len * sizeof(UInt32)).to_u64)
+      byte_len = len.to_i64 * sizeof(UInt32).to_i64
+      buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+      begin
+        if len > 0
+          AlignedLibC.memcpy(buf.data_ptr.as(Void*), arr.to_unsafe.as(Void*), byte_len.to_u64)
+        end
+        new(buf, len)
+      rescue ex
+        buf.release
+        raise ex
       end
-      new(buf, len)
     end
 
     # Builds a `SelectionVector` containing every row where `mask[i] == true`
     # (null mask entries are treated as false, matching SQL WHERE semantics).
+    # Uses 64-bit word-wise AND + hardware CTZ (`trailing_zeros_count`) for both
+    # nullable and non-nullable masks, aligned and sliced.
     def self.from_boolean_array(
       mask : BooleanArray,
       pool : MemoryPool = MemoryPool.default,
     ) : SelectionVector
       len = mask.length
-      buf = AlignedBuffer.allocate(len * sizeof(UInt32), pool: pool, zero: false)
+      buf = AlignedBuffer.allocate(len.to_i64 * sizeof(UInt32).to_i64, pool: pool, zero: false)
       out_ptr = buf.as_ptr(UInt32)
       count = 0
 
-      if validity = mask.validity
-        len.times do |i|
-          if validity.valid?(i) && mask.values.valid?(i)
-            out_ptr[count] = i.to_u32
-            count += 1
-          end
-        end
-      elsif mask.values.bit_offset == 0
-        # Word-wise scan using trailing_zeros_count (CTZ): skips 64 false bits in 1 cycle!
+      if len > 0
         words = ValidityBitmap.words_for_bits(len)
-        word_ptr = mask.values.buffer.as_ptr(UInt64)
-        words.times do |w|
-          word = word_ptr[w]
-          base = w << 6
-          # Mask trailing bits in final partial word
-          if base + 64 > len
-            rem = len - base
-            word &= (1_u64 << rem) - 1_u64
+        full_words = len >> 6
+        rem = len & 63
+        val_bm = mask.values
+        val_buf = val_bm.buffer
+        val_ptr = val_buf.data_ptr
+        val_len = val_buf.byte_length
+        val_off = val_bm.bit_offset.to_i64
+
+        if validity = mask.validity
+          valid_buf = validity.buffer
+          valid_ptr = valid_buf.data_ptr
+          valid_len = valid_buf.byte_length
+          valid_off = validity.bit_offset.to_i64
+
+          if val_off == 0_i64 && valid_off == 0_i64 &&
+             val_len >= full_words.to_i64 * 8_i64 && valid_len >= full_words.to_i64 * 8_i64 &&
+             (val_ptr.address & 7_u64) == 0_u64 && (valid_ptr.address & 7_u64) == 0_u64
+            val_words = val_buf.as_ptr(UInt64)
+            valid_words = valid_buf.as_ptr(UInt64)
+            full_words.times do |w|
+              word = val_words[w] & valid_words[w]
+              base = w << 6
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                out_ptr[count] = (base + tz).to_u32
+                count += 1
+                word &= word - 1_u64
+              end
+            end
+            if rem > 0
+              base = full_words << 6
+              bit_pos = base.to_i64
+              word = ValidityBitmap.read_word_at(val_ptr, val_len, bit_pos) &
+                     ValidityBitmap.read_word_at(valid_ptr, valid_len, bit_pos) &
+                     ((1_u64 << rem) - 1_u64)
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                out_ptr[count] = (base + tz).to_u32
+                count += 1
+                word &= word - 1_u64
+              end
+            end
+          else
+            words.times do |w|
+              base = w << 6
+              bit_off = base.to_i64
+              word = ValidityBitmap.read_word_at(val_ptr, val_len, val_off + bit_off) &
+                     ValidityBitmap.read_word_at(valid_ptr, valid_len, valid_off + bit_off)
+              if base + 64 > len
+                word &= (1_u64 << (len - base)) - 1_u64
+              end
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                out_ptr[count] = (base + tz).to_u32
+                count += 1
+                word &= word - 1_u64
+              end
+            end
           end
-          while word != 0_u64
-            tz = word.trailing_zeros_count
-            out_ptr[count] = (base + tz).to_u32
-            count += 1
-            word &= word - 1_u64 # clear lowest set bit
-          end
-        end
-      else
-        len.times do |i|
-          if mask.values.valid?(i)
-            out_ptr[count] = i.to_u32
-            count += 1
+        else
+          if val_off == 0_i64 && val_len >= full_words.to_i64 * 8_i64 && (val_ptr.address & 7_u64) == 0_u64
+            val_words = val_buf.as_ptr(UInt64)
+            full_words.times do |w|
+              word = val_words[w]
+              base = w << 6
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                out_ptr[count] = (base + tz).to_u32
+                count += 1
+                word &= word - 1_u64
+              end
+            end
+            if rem > 0
+              base = full_words << 6
+              word = ValidityBitmap.read_word_at(val_ptr, val_len, base.to_i64) &
+                     ((1_u64 << rem) - 1_u64)
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                out_ptr[count] = (base + tz).to_u32
+                count += 1
+                word &= word - 1_u64
+              end
+            end
+          else
+            words.times do |w|
+              base = w << 6
+              word = ValidityBitmap.read_word_at(val_ptr, val_len, val_off + base.to_i64)
+              if base + 64 > len
+                word &= (1_u64 << (len - base)) - 1_u64
+              end
+              while word != 0_u64
+                tz = word.trailing_zeros_count
+                out_ptr[count] = (base + tz).to_u32
+                count += 1
+                word &= word - 1_u64
+              end
+            end
           end
         end
       end
@@ -73,11 +149,23 @@ module Arrow
     end
 
     def initialize(@indices : AlignedBuffer, @length : Int32)
+      raise ArgumentError.new("Negative SelectionVector length: #{@length}") if @length < 0
+      needed_bytes = @length.to_i64 * sizeof(UInt32).to_i64
+      if @indices.byte_length < needed_bytes
+        raise ArgumentError.new(
+          "SelectionVector indices buffer too small: #{@indices.byte_length} bytes, need #{needed_bytes}"
+        )
+      end
     end
 
     @[AlwaysInline]
     def indices_ptr : Pointer(UInt32)
       @indices.as_ptr(UInt32)
+    end
+
+    @[AlwaysInline]
+    def to_slice : Slice(UInt32)
+      @indices.as_slice(UInt32, @length)
     end
 
     @[AlwaysInline]
@@ -97,23 +185,34 @@ module Arrow
     # Composes a downstream selection `inner` (indexing into `self`) onto `self`.
     def compose(inner : SelectionVector, pool : MemoryPool = MemoryPool.default) : SelectionVector
       len = inner.length
-      buf = AlignedBuffer.allocate(len * sizeof(UInt32), pool: pool, zero: false)
+      buf = AlignedBuffer.allocate(len.to_i64 * sizeof(UInt32).to_i64, pool: pool, zero: false)
       out_ptr = buf.as_ptr(UInt32)
       self_ptr = indices_ptr
       in_ptr = inner.indices_ptr
+      self_len = @length.to_u32
 
       len.times do |i|
-        out_ptr[i] = self_ptr[in_ptr[i]]
+        idx = in_ptr[i]
+        if idx >= self_len
+          buf.release
+          raise IndexOutOfBoundsError.new(
+            "SelectionVector#compose index #{idx} out of bounds for length #{@length}"
+          )
+        end
+        out_ptr[i] = self_ptr[idx]
       end
 
       SelectionVector.new(buf, len)
     end
 
     def slice(offset : Int32, len : Int32) : SelectionVector
-      if offset < 0 || len < 0 || offset + len > @length
-        raise IndexOutOfBoundsError.new("SelectionVector slice [#{offset}, #{offset + len}) out of bounds for length #{@length}")
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
+        raise IndexOutOfBoundsError.new(
+          "SelectionVector slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}"
+        )
       end
-      SelectionVector.new(@indices.slice(offset * sizeof(UInt32), len * sizeof(UInt32)), len)
+      elem_size = sizeof(UInt32).to_i64
+      SelectionVector.new(@indices.slice(offset.to_i64 * elem_size, len.to_i64 * elem_size), len)
     end
 
     def to_a : Array(UInt32)

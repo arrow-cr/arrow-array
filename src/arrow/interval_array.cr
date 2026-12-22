@@ -101,6 +101,10 @@ module Arrow
     end
   end
 
+  # Layout invariants verified at load time (constant-folded by LLVM).
+  raise "IntervalDayTime must be 8 bytes, got #{sizeof(IntervalDayTime)}" unless sizeof(IntervalDayTime) == 8
+  raise "IntervalMonthDayNano must be 16 bytes, got #{sizeof(IntervalMonthDayNano)}" unless sizeof(IntervalMonthDayNano) == 16
+
   # Arrow-compatible `Interval` column supporting all three Arrow interval units:
   # - `IntervalUnit::YearMonth`: 4-byte `Int32` months
   # - `IntervalUnit::DayTime`: 8-byte `{days : Int32, milliseconds : Int32}` (`IntervalDayTime` / `Int64`)
@@ -130,8 +134,9 @@ module Arrow
     ) : IntervalArray
       arr = items.is_a?(Array(Int32?)) ? items : items.to_a
       len = arr.size
-      buf = AlignedBuffer.allocate(len.to_i64 * 4, pool: pool, zero: true)
+      buf = AlignedBuffer.allocate(len.to_i64 * 4_i64, pool: pool, zero: true)
       vb = ValidityBitmapBuilder.new(len, pool: pool)
+      valid : ValidityBitmap? = nil
       begin
         ptr = buf.as_ptr(Int32)
         arr.each_with_index do |v, i|
@@ -142,8 +147,10 @@ module Arrow
             vb.append(true)
           end
         end
-        new(buf, len, vb.finish, DataType.interval(IntervalUnit::YearMonth))
+        valid = vb.finish
+        new(buf, len, valid, DataType.interval(IntervalUnit::YearMonth))
       rescue ex
+        valid.try(&.release)
         vb.release
         buf.release
         raise ex
@@ -156,8 +163,9 @@ module Arrow
     ) : IntervalArray
       arr = items.is_a?(Array(IntervalDayTime?)) ? items : items.to_a
       len = arr.size
-      buf = AlignedBuffer.allocate(len.to_i64 * 8, pool: pool, zero: true)
+      buf = AlignedBuffer.allocate(len.to_i64 * 8_i64, pool: pool, zero: true)
       vb = ValidityBitmapBuilder.new(len, pool: pool)
+      valid : ValidityBitmap? = nil
       begin
         ptr = buf.as_ptr(IntervalDayTime)
         arr.each_with_index do |v, i|
@@ -168,8 +176,10 @@ module Arrow
             vb.append(true)
           end
         end
-        new(buf, len, vb.finish, DataType.interval(IntervalUnit::DayTime))
+        valid = vb.finish
+        new(buf, len, valid, DataType.interval(IntervalUnit::DayTime))
       rescue ex
+        valid.try(&.release)
         vb.release
         buf.release
         raise ex
@@ -182,8 +192,9 @@ module Arrow
     ) : IntervalArray
       arr = items.is_a?(Array(Int64?)) ? items : items.to_a
       len = arr.size
-      buf = AlignedBuffer.allocate(len.to_i64 * 8, pool: pool, zero: true)
+      buf = AlignedBuffer.allocate(len.to_i64 * 8_i64, pool: pool, zero: true)
       vb = ValidityBitmapBuilder.new(len, pool: pool)
+      valid : ValidityBitmap? = nil
       begin
         ptr = buf.as_ptr(Int64)
         arr.each_with_index do |v, i|
@@ -194,8 +205,10 @@ module Arrow
             vb.append(true)
           end
         end
-        new(buf, len, vb.finish, DataType.interval(IntervalUnit::DayTime))
+        valid = vb.finish
+        new(buf, len, valid, DataType.interval(IntervalUnit::DayTime))
       rescue ex
+        valid.try(&.release)
         vb.release
         buf.release
         raise ex
@@ -208,8 +221,9 @@ module Arrow
     ) : IntervalArray
       arr = items.is_a?(Array(IntervalMonthDayNano?)) ? items : items.to_a
       len = arr.size
-      buf = AlignedBuffer.allocate(len.to_i64 * 16, pool: pool, zero: true)
+      buf = AlignedBuffer.allocate(len.to_i64 * 16_i64, pool: pool, zero: true)
       vb = ValidityBitmapBuilder.new(len, pool: pool)
+      valid : ValidityBitmap? = nil
       begin
         ptr = buf.as_ptr(IntervalMonthDayNano)
         arr.each_with_index do |v, i|
@@ -220,8 +234,10 @@ module Arrow
             vb.append(true)
           end
         end
-        new(buf, len, vb.finish, DataType.interval(IntervalUnit::MonthDayNano))
+        valid = vb.finish
+        new(buf, len, valid, DataType.interval(IntervalUnit::MonthDayNano))
       rescue ex
+        valid.try(&.release)
         vb.release
         buf.release
         raise ex
@@ -236,6 +252,16 @@ module Arrow
     )
       unless @data_type.interval?
         raise TypeError.new("IntervalArray requires DataType::Interval, got #{@data_type}")
+      end
+      raise ArgumentError.new("Negative IntervalArray length: #{@length}") if @length < 0
+      needed_bytes = @length.to_i64 * byte_width.to_i64
+      if @values.byte_length < needed_bytes
+        raise ArgumentError.new(
+          "IntervalArray values buffer too small: #{@values.byte_length} bytes, need #{needed_bytes}"
+        )
+      end
+      if (v = @validity) && v.length != @length
+        raise ArgumentError.new("IntervalArray validity length #{v.length} != length #{@length}")
       end
     end
 
@@ -315,24 +341,60 @@ module Arrow
     end
 
     def to_a : Array(IntervalMonthDayNano?)
-      Array(IntervalMonthDayNano?).new(@length) { |i| self[i] }
+      v = @validity
+      case unit
+      when .year_month?
+        ptr = year_month_ptr
+        if v
+          Array(IntervalMonthDayNano?).new(@length) { |i| v.valid?(i) ? IntervalMonthDayNano.new(ptr[i], 0_i32, 0_i64) : nil }
+        else
+          Array(IntervalMonthDayNano?).new(@length) { |i| IntervalMonthDayNano.new(ptr[i], 0_i32, 0_i64) }
+        end
+      when .day_time?
+        ptr = day_time_ptr
+        if v
+          Array(IntervalMonthDayNano?).new(@length) { |i| v.valid?(i) ? ptr[i].to_month_day_nano : nil }
+        else
+          Array(IntervalMonthDayNano?).new(@length) { |i| ptr[i].to_month_day_nano }
+        end
+      else
+        ptr = month_day_nano_ptr
+        if v
+          Array(IntervalMonthDayNano?).new(@length) { |i| v.valid?(i) ? ptr[i] : nil }
+        else
+          Array(IntervalMonthDayNano?).new(@length) { |i| ptr[i] }
+        end
+      end
     end
 
     def slice(offset : Int32, len : Int32) : IntervalArray
-      if offset < 0 || len < 0 || offset + len > @length
-        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset + len}) out of bounds for length #{@length}")
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
+        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
       end
       bw = byte_width.to_i64
-      IntervalArray.new(
-        @values.slice(offset.to_i64 * bw, len.to_i64 * bw),
-        len,
-        @validity.try(&.slice(offset, len)),
-        @data_type
-      )
+      sliced_vals = @values.slice(offset.to_i64 * bw, len.to_i64 * bw)
+      sliced_valid : ValidityBitmap? = nil
+      begin
+        sliced_valid = @validity.try(&.slice(offset, len))
+        IntervalArray.new(sliced_vals, len, sliced_valid, @data_type)
+      rescue ex
+        sliced_valid.try(&.release)
+        sliced_vals.release
+        raise ex
+      end
     end
 
     def retain : IntervalArray
-      IntervalArray.new(@values.retain, @length, @validity.try(&.retain), @data_type)
+      ret_vals = @values.retain
+      ret_valid : ValidityBitmap? = nil
+      begin
+        ret_valid = @validity.try(&.retain)
+        IntervalArray.new(ret_vals, @length, ret_valid, @data_type)
+      rescue ex
+        ret_valid.try(&.release)
+        ret_vals.release
+        raise ex
+      end
     end
 
     def release : Nil
@@ -349,11 +411,15 @@ module Arrow
 
   # Streaming builder for `IntervalArray`.
   class IntervalArrayBuilder
+    MS_PER_DAY = 86_400_000_i64
+
     getter length : Int32 = 0
     getter pool : MemoryPool
     getter data_type : DataType
 
-    @values : BufferBuilder
+    @ym_values : TypedBufferBuilder(Int32)? = nil
+    @dt_values : TypedBufferBuilder(IntervalDayTime)? = nil
+    @mdn_values : TypedBufferBuilder(IntervalMonthDayNano)? = nil
     @validity : ValidityBitmapBuilder
 
     def initialize(
@@ -362,8 +428,14 @@ module Arrow
       @pool : MemoryPool = MemoryPool.default,
     )
       @data_type = DataType.interval(unit)
-      bw = @data_type.primitive_byte_width.not_nil!
-      @values = BufferBuilder.new(initial_capacity.to_i64 * bw, pool: @pool)
+      case unit
+      when .year_month?
+        @ym_values = TypedBufferBuilder(Int32).new(initial_capacity, pool: @pool)
+      when .day_time?
+        @dt_values = TypedBufferBuilder(IntervalDayTime).new(initial_capacity, pool: @pool)
+      when .month_day_nano?
+        @mdn_values = TypedBufferBuilder(IntervalMonthDayNano).new(initial_capacity, pool: @pool)
+      end
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
     end
 
@@ -373,28 +445,28 @@ module Arrow
 
     def append_year_month(months : Int32) : Nil
       raise TypeError.new("Expected Interval(YearMonth), got #{@data_type}") unless unit.year_month?
-      @values.append_value(months)
+      @ym_values.not_nil!.append(months)
       @validity.append(true)
       @length += 1
     end
 
     def append_day_time(value : IntervalDayTime) : Nil
       raise TypeError.new("Expected Interval(DayTime), got #{@data_type}") unless unit.day_time?
-      @values.append_value(value)
+      @dt_values.not_nil!.append(value)
       @validity.append(true)
       @length += 1
     end
 
     def append_day_time_i64(value : Int64) : Nil
       raise TypeError.new("Expected Interval(DayTime), got #{@data_type}") unless unit.day_time?
-      @values.append_value(value)
+      @dt_values.not_nil!.append(IntervalDayTime.from_i64(value))
       @validity.append(true)
       @length += 1
     end
 
     def append_month_day_nano(value : IntervalMonthDayNano) : Nil
       raise TypeError.new("Expected Interval(MonthDayNano), got #{@data_type}") unless unit.month_day_nano?
-      @values.append_value(value)
+      @mdn_values.not_nil!.append(value)
       @validity.append(true)
       @length += 1
     end
@@ -404,7 +476,16 @@ module Arrow
       when .year_month?
         append_year_month(value.months)
       when .day_time?
-        append_day_time(IntervalDayTime.new(value.days, (value.nanoseconds.tdiv(1_000_000_i64)).to_i32))
+        # Fold whole days out of nanoseconds before narrowing remaining ms to Int32
+        # so intervals >= 24.85 days never overflow Int32.
+        total_ms = value.nanoseconds.tdiv(1_000_000_i64)
+        extra_days = total_ms.tdiv(MS_PER_DAY)
+        rem_ms = total_ms.remainder(MS_PER_DAY)
+        total_days = value.days.to_i64 + extra_days
+        if total_days < Int32::MIN || total_days > Int32::MAX
+          raise OverflowError.new("DayTime interval days #{total_days} overflows Int32")
+        end
+        append_day_time(IntervalDayTime.new(total_days.to_i32, rem_ms.to_i32))
       when .month_day_nano?
         append_month_day_nano(value)
       end
@@ -413,11 +494,11 @@ module Arrow
     def append_null : Nil
       case unit
       when .year_month?
-        @values.append_value(0_i32)
+        @ym_values.not_nil!.append(0_i32)
       when .day_time?
-        @values.append_value(0_i64)
+        @dt_values.not_nil!.append(IntervalDayTime.zero)
       when .month_day_nano?
-        @values.append_value(IntervalMonthDayNano.zero)
+        @mdn_values.not_nil!.append(IntervalMonthDayNano.zero)
       end
       @validity.append(false)
       @length += 1
@@ -426,11 +507,27 @@ module Arrow
     def finish : IntervalArray
       len = @length
       @length = 0
-      IntervalArray.new(@values.finish, len, @validity.finish, @data_type)
+      vals = case unit
+             when .year_month?     then @ym_values.not_nil!.finish
+             when .day_time?       then @dt_values.not_nil!.finish
+             when .month_day_nano? then @mdn_values.not_nil!.finish
+             else                       @mdn_values.not_nil!.finish
+             end
+      valid : ValidityBitmap? = nil
+      begin
+        valid = @validity.finish
+        IntervalArray.new(vals, len, valid, @data_type)
+      rescue ex
+        valid.try(&.release)
+        vals.release
+        raise ex
+      end
     end
 
     def release : Nil
-      @values.release
+      @ym_values.try(&.release)
+      @dt_values.try(&.release)
+      @mdn_values.try(&.release)
       @validity.release
       @length = 0
     end

@@ -54,6 +54,16 @@ module Arrow
       @length : Int32,
       @validity : ValidityBitmap? = nil,
     )
+      raise ArgumentError.new("Negative BinaryViewArray length: #{@length}") if @length < 0
+      needed_bytes = @length.to_i64 * sizeof(StringView).to_i64
+      if @views.byte_length < needed_bytes
+        raise ArgumentError.new(
+          "BinaryViewArray views buffer too small: #{@views.byte_length} bytes, need #{needed_bytes}"
+        )
+      end
+      if (v = @validity) && v.length != @length
+        raise ArgumentError.new("BinaryViewArray validity length #{v.length} != length #{@length}")
+      end
     end
 
     @[AlwaysInline]
@@ -70,14 +80,22 @@ module Arrow
       if len <= StringView::INLINE_MAX_LEN
         Bytes.new(v_ptr.as(Pointer(UInt8)) + 4, len)
       else
-        buf = @data_buffers[v_ptr.value.buffer_index]
+        buf_idx = v_ptr.value.buffer_index
+        if buf_idx < 0 || buf_idx >= @data_buffers.size
+          raise IndexOutOfBoundsError.new(
+            "StringView buffer_index #{buf_idx} out of bounds for #{@data_buffers.size} data buffers"
+          )
+        end
+        buf = @data_buffers.to_unsafe[buf_idx]
         Bytes.new(buf.data_ptr + v_ptr.value.buffer_offset, len)
       end
     end
 
     # Fast zero-allocation equality check between index `i` and a target byte slice.
+    # Caller guarantees `index` is valid (non-null). Use `#equals_bytes?` when nullness
+    # has not been pre-checked.
     @[AlwaysInline]
-    def equals_bytes?(index : Int32, target : Bytes) : Bool
+    def raw_equals_bytes?(index : Int32, target : Bytes) : Bool
       v_ptr = views_ptr + index
       len = v_ptr.value.length
       return false unless len == target.size
@@ -88,13 +106,27 @@ module Arrow
         AlignedLibC.memcmp(src.as(Void*), target.to_unsafe.as(Void*), len.to_u64) == 0
       else
         target_prefix = 0_u32
-        AlignedLibC.memcpy(pointerof(target_prefix).as(Void*), target.to_unsafe.as(Void*), 4_u64)
+        Intrinsics.memcpy(pointerof(target_prefix).as(Void*), target.to_unsafe.as(Void*), 4_u64, false)
         return false unless v_ptr.value.prefix == target_prefix
 
-        buf = @data_buffers[v_ptr.value.buffer_index]
-        src = buf.data_ptr + v_ptr.value.buffer_offset
-        AlignedLibC.memcmp(src.as(Void*), target.to_unsafe.as(Void*), len.to_u64) == 0
+        buf_idx = v_ptr.value.buffer_index
+        if buf_idx < 0 || buf_idx >= @data_buffers.size
+          raise IndexOutOfBoundsError.new(
+            "StringView buffer_index #{buf_idx} out of bounds for #{@data_buffers.size} data buffers"
+          )
+        end
+        buf = @data_buffers.to_unsafe[buf_idx]
+        src = buf.data_ptr + v_ptr.value.buffer_offset + 4
+        AlignedLibC.memcmp(src.as(Void*), (target.to_unsafe + 4).as(Void*), (len - 4).to_u64) == 0
       end
+    end
+
+    # Null-safe zero-allocation equality check between index `i` and a target byte slice.
+    # Returns `false` if row `index` is null.
+    @[AlwaysInline]
+    def equals_bytes?(index : Int32, target : Bytes) : Bool
+      return false if null?(index)
+      raw_equals_bytes?(index, target)
     end
 
     # Materializes an owned `Bytes` slice at `index` (or `nil` if null).
@@ -107,25 +139,78 @@ module Arrow
     end
 
     def to_a : Array(Bytes?)
-      Array(Bytes?).new(@length) { |i| self[i] }
+      base_ptr = views_ptr
+      bufs_ptr = @data_buffers.to_unsafe
+      bufs_size = @data_buffers.size
+      if v = @validity
+        Array(Bytes?).new(@length) do |i|
+          if v.valid?(i)
+            vp = base_ptr + i
+            len = vp.value.length
+            if len <= StringView::INLINE_MAX_LEN
+              Bytes.new(vp.as(Pointer(UInt8)) + 4, len).dup
+            else
+              buf_idx = vp.value.buffer_index
+              if buf_idx < 0 || buf_idx >= bufs_size
+                raise IndexOutOfBoundsError.new("StringView buffer_index #{buf_idx} out of bounds for #{bufs_size} data buffers")
+              end
+              Bytes.new(bufs_ptr[buf_idx].data_ptr + vp.value.buffer_offset, len).dup
+            end
+          else
+            nil
+          end
+        end
+      else
+        Array(Bytes?).new(@length) do |i|
+          vp = base_ptr + i
+          len = vp.value.length
+          if len <= StringView::INLINE_MAX_LEN
+            Bytes.new(vp.as(Pointer(UInt8)) + 4, len).dup
+          else
+            buf_idx = vp.value.buffer_index
+            if buf_idx < 0 || buf_idx >= bufs_size
+              raise IndexOutOfBoundsError.new("StringView buffer_index #{buf_idx} out of bounds for #{bufs_size} data buffers")
+            end
+            Bytes.new(bufs_ptr[buf_idx].data_ptr + vp.value.buffer_offset, len).dup
+          end
+        end
+      end
     end
 
     def slice(offset : Int32, len : Int32) : BinaryViewArray
-      if offset < 0 || len < 0 || offset + len > @length
-        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset + len}) out of bounds for length #{@length}")
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
+        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
       end
-      sliced_views = @views.slice(offset * sizeof(StringView), len * sizeof(StringView))
-      retained_data = @data_buffers.map(&.retain)
-      BinaryViewArray.new(sliced_views, retained_data, len, @validity.try(&.slice(offset, len)))
+      elem_size = sizeof(StringView).to_i64
+      sliced_views = @views.slice(offset.to_i64 * elem_size, len.to_i64 * elem_size)
+      retained_data = Array(AlignedBuffer).new(@data_buffers.size)
+      sliced_valid : ValidityBitmap? = nil
+      begin
+        @data_buffers.each { |b| retained_data << b.retain }
+        sliced_valid = @validity.try(&.slice(offset, len))
+        BinaryViewArray.new(sliced_views, retained_data, len, sliced_valid)
+      rescue ex
+        sliced_valid.try(&.release)
+        retained_data.each(&.release)
+        sliced_views.release
+        raise ex
+      end
     end
 
     def retain : BinaryViewArray
-      BinaryViewArray.new(
-        @views.retain,
-        @data_buffers.map(&.retain),
-        @length,
-        @validity.try(&.retain)
-      )
+      ret_views = @views.retain
+      retained_data = Array(AlignedBuffer).new(@data_buffers.size)
+      ret_valid : ValidityBitmap? = nil
+      begin
+        @data_buffers.each { |b| retained_data << b.retain }
+        ret_valid = @validity.try(&.retain)
+        BinaryViewArray.new(ret_views, retained_data, @length, ret_valid)
+      rescue ex
+        ret_valid.try(&.release)
+        retained_data.each(&.release)
+        ret_views.release
+        raise ex
+      end
     end
 
     def release : Nil
@@ -143,7 +228,7 @@ module Arrow
     getter length : Int32 = 0
     getter pool : MemoryPool
 
-    @views : BufferBuilder
+    @views : TypedBufferBuilder(StringView)
     @validity : ValidityBitmapBuilder
     @completed_blocks : Array(AlignedBuffer)
     @current_block : BufferBuilder?
@@ -154,7 +239,7 @@ module Arrow
       @pool : MemoryPool = MemoryPool.default,
       @block_size : Int32 = DEFAULT_BLOCK_SIZE,
     )
-      @views = BufferBuilder.new(initial_capacity * sizeof(StringView), pool: @pool)
+      @views = TypedBufferBuilder(StringView).new(initial_capacity, pool: @pool)
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
       @completed_blocks = [] of AlignedBuffer
       @current_block = nil
@@ -169,14 +254,14 @@ module Arrow
       len = bytes.size
       if len <= StringView::INLINE_MAX_LEN
         view = StringView.make_inline(bytes.to_unsafe, len)
-        @views.append_value(view)
+        @views.append(view)
       else
         block = ensure_block(len)
         offset = block.byte_length.to_i32
         buf_idx = @completed_blocks.size
         block.append(bytes)
         view = StringView.make_outline(bytes.to_unsafe, len, buf_idx, offset)
-        @views.append_value(view)
+        @views.append(view)
       end
       @validity.append(true)
       @length += 1
@@ -184,7 +269,7 @@ module Arrow
 
     @[AlwaysInline]
     def append_null : Nil
-      @views.append_value(StringView.new)
+      @views.append(StringView.new)
       @validity.append(false)
       @length += 1
     end
@@ -223,7 +308,17 @@ module Arrow
       blocks = @completed_blocks
       @completed_blocks = [] of AlignedBuffer
       @length = 0
-      BinaryViewArray.new(@views.finish, blocks, len, @validity.finish)
+      views_buf = @views.finish
+      valid : ValidityBitmap? = nil
+      begin
+        valid = @validity.finish
+        BinaryViewArray.new(views_buf, blocks, len, valid)
+      rescue ex
+        valid.try(&.release)
+        views_buf.release
+        blocks.each(&.release)
+        raise ex
+      end
     end
 
     def release : Nil

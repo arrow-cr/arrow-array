@@ -3,7 +3,7 @@ require "./array"
 module Arrow
   # Contiguous, 64-byte aligned columnar array for fixed-width primitive types.
   #
-  # Element buffers live off-GC in `AlignedBuffer`, allowing LLVM 23 to
+  # Element buffers live off-GC in `AlignedBuffer`, allowing LLVM to
   # auto-vectorize tight `Pointer(T)` loops to NEON/AVX2 SIMD instructions.
   class PrimitiveArray(T) < ColumnArray
     getter data_type : DataType
@@ -44,11 +44,17 @@ module Arrow
     ) : PrimitiveArray(T)
       arr = items.is_a?(Array(T)) ? items : items.to_a
       len = arr.size
-      buf = AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: false)
-      if len > 0
-        AlignedLibC.memcpy(buf.data_ptr.as(Void*), arr.to_unsafe.as(Void*), (len * sizeof(T)).to_u64)
+      byte_len = len.to_i64 * sizeof(T).to_i64
+      buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+      begin
+        if len > 0
+          AlignedLibC.memcpy(buf.data_ptr.as(Void*), arr.to_unsafe.as(Void*), byte_len.to_u64)
+        end
+        new(buf, len, nil, data_type)
+      rescue ex
+        buf.release
+        raise ex
       end
-      new(buf, len, nil, data_type)
     end
 
     def self.from_nullable(
@@ -58,8 +64,9 @@ module Arrow
     ) : PrimitiveArray(T)
       arr = items.is_a?(Array(T?)) ? items : items.to_a
       len = arr.size
-      buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: true)
+      buf = AlignedBuffer.allocate(len.to_i64 * sizeof(T).to_i64, pool: pool, zero: true)
       vb = ValidityBitmapBuilder.new(len, pool: pool)
+      valid : ValidityBitmap? = nil
       begin
         ptr = buf.as_ptr(T)
 
@@ -72,8 +79,10 @@ module Arrow
           end
         end
 
-        new(buf, len, vb.finish, data_type)
+        valid = vb.finish
+        new(buf, len, valid, data_type)
       rescue ex
+        valid.try(&.release)
         vb.release
         buf.release
         raise ex
@@ -86,11 +95,26 @@ module Arrow
       @validity : ValidityBitmap? = nil,
       @data_type : DataType = PrimitiveArray(T).default_data_type,
     )
+      raise ArgumentError.new("Negative PrimitiveArray length: #{@length}") if @length < 0
+      needed_bytes = @length.to_i64 * sizeof(T).to_i64
+      if @values.byte_length < needed_bytes
+        raise ArgumentError.new(
+          "PrimitiveArray values buffer too small: #{@values.byte_length} bytes, need #{needed_bytes}"
+        )
+      end
+      if (v = @validity) && v.length != @length
+        raise ArgumentError.new("PrimitiveArray validity length #{v.length} != length #{@length}")
+      end
     end
 
     @[AlwaysInline]
     def values_ptr : Pointer(T)
       @values.as_ptr(T)
+    end
+
+    @[AlwaysInline]
+    def to_slice : Slice(T)
+      @values.as_slice(T, @length)
     end
 
     @[AlwaysInline]
@@ -107,20 +131,42 @@ module Arrow
     end
 
     def to_a : Array(T?)
-      Array(T?).new(@length) { |i| self[i] }
+      ptr = values_ptr
+      if v = @validity
+        Array(T?).new(@length) { |i| v.valid?(i) ? ptr[i] : nil }
+      else
+        Array(T?).new(@length) { |i| ptr[i] }
+      end
     end
 
     def slice(offset : Int32, len : Int32) : PrimitiveArray(T)
-      if offset < 0 || len < 0 || offset + len > @length
-        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset + len}) out of bounds for length #{@length}")
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
+        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
       end
-      sliced_vals = @values.slice(offset * sizeof(T), len * sizeof(T))
-      sliced_valid = @validity.try(&.slice(offset, len))
-      PrimitiveArray(T).new(sliced_vals, len, sliced_valid, @data_type)
+      elem_size = sizeof(T).to_i64
+      sliced_vals = @values.slice(offset.to_i64 * elem_size, len.to_i64 * elem_size)
+      sliced_valid : ValidityBitmap? = nil
+      begin
+        sliced_valid = @validity.try(&.slice(offset, len))
+        PrimitiveArray(T).new(sliced_vals, len, sliced_valid, @data_type)
+      rescue ex
+        sliced_valid.try(&.release)
+        sliced_vals.release
+        raise ex
+      end
     end
 
     def retain : PrimitiveArray(T)
-      PrimitiveArray(T).new(@values.retain, @length, @validity.try(&.retain), @data_type)
+      ret_vals = @values.retain
+      ret_valid : ValidityBitmap? = nil
+      begin
+        ret_valid = @validity.try(&.retain)
+        PrimitiveArray(T).new(ret_vals, @length, ret_valid, @data_type)
+      rescue ex
+        ret_valid.try(&.release)
+        ret_vals.release
+        raise ex
+      end
     end
 
     def release : Nil
@@ -135,7 +181,7 @@ module Arrow
     getter pool : MemoryPool
     getter data_type : DataType
 
-    @values : BufferBuilder
+    @values : TypedBufferBuilder(T)
     @validity : ValidityBitmapBuilder
 
     def initialize(
@@ -143,20 +189,20 @@ module Arrow
       @pool : MemoryPool = MemoryPool.default,
       @data_type : DataType = PrimitiveArray(T).default_data_type,
     )
-      @values = BufferBuilder.new(initial_capacity * sizeof(T), pool: @pool)
+      @values = TypedBufferBuilder(T).new(initial_capacity, pool: @pool)
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
     end
 
     @[AlwaysInline]
     def append(value : T) : Nil
-      @values.append_value(value)
+      @values.append(value)
       @validity.append(true)
       @length += 1
     end
 
     @[AlwaysInline]
     def append_null : Nil
-      @values.append_value(T.zero)
+      @values.append(T.zero)
       @validity.append(false)
       @length += 1
     end
@@ -173,7 +219,16 @@ module Arrow
     def finish : PrimitiveArray(T)
       len = @length
       @length = 0
-      PrimitiveArray(T).new(@values.finish, len, @validity.finish, @data_type)
+      vals = @values.finish
+      valid : ValidityBitmap? = nil
+      begin
+        valid = @validity.finish
+        PrimitiveArray(T).new(vals, len, valid, @data_type)
+      rescue ex
+        valid.try(&.release)
+        vals.release
+        raise ex
+      end
     end
 
     def release : Nil

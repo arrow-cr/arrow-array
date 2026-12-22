@@ -43,9 +43,9 @@ module Arrow
     end
 
     def slice(offset : Int32, len : Int32) : NullColumnArray
-      if offset < 0 || len < 0 || offset + len > @length
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new(
-          "NullColumnArray slice [#{offset}, #{offset + len}) out of bounds for length #{@length}"
+          "NullColumnArray slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}"
         )
       end
       NullColumnArray.new(len)

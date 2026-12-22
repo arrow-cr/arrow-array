@@ -86,10 +86,12 @@ module Arrow
       IntervalArray.new(AlignedBuffer.allocate(0_i64, pool: pool, zero: true), 0, nil, dt)
     when .list?
       offsets = AlignedBuffer.allocate(sizeof(Int32).to_i64, pool: pool, zero: true)
+      list_values : ColumnArray? = nil
       begin
-        values = empty_array(dt.list_element_type, pool)
-        ListArray.new(offsets, values, 0, nil, 0, dt)
+        list_values = empty_array(dt.list_element_type, pool)
+        ListArray.new(offsets, list_values, 0, nil, 0, dt)
       rescue ex
+        list_values.try(&.release)
         offsets.release
         raise ex
       end
@@ -106,29 +108,32 @@ module Arrow
       end
     when .map?
       offsets = AlignedBuffer.allocate(sizeof(Int32).to_i64, pool: pool, zero: true)
+      keys : ColumnArray? = nil
+      vals : ColumnArray? = nil
       entries : StructArray? = nil
       begin
         keys = empty_array(dt.map_key_type, pool)
-        vals = begin
-          empty_array(dt.map_value_type, pool)
-        rescue ex
-          keys.release
-          raise ex
-        end
+        vals = empty_array(dt.map_value_type, pool)
         entries = StructArray.new([dt.map_key_name, dt.map_value_name], [keys, vals] of ColumnArray, 0)
+        keys = nil
+        vals = nil
         MapArray.new(offsets, entries, 0, nil, 0, dt)
       rescue ex
         entries.try(&.release)
+        keys.try(&.release)
+        vals.try(&.release)
         offsets.release
         raise ex
       end
     when .dictionary?
       keys_buf = AlignedBuffer.allocate(0_i64, pool: pool, zero: true)
       keys = Int32Array.new(keys_buf, 0, nil)
+      dict_values : ColumnArray? = nil
       begin
-        values = empty_array(dt.dict_value_type, pool)
-        DictionaryArray.new(keys, values, nil, dt)
+        dict_values = empty_array(dt.dict_value_type, pool)
+        DictionaryArray.new(keys, dict_values, nil, dt)
       rescue ex
+        dict_values.try(&.release)
         keys.release
         raise ex
       end

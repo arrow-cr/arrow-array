@@ -45,12 +45,12 @@ module Arrow
 
     getter schema : Schema
 
-    @batches : Array(RecordBatch)
+    @batches : Array(RecordBatch?)
     @index : Int32 = 0
     @closed : Bool = false
 
     def initialize(@schema : Schema, batches : Array(RecordBatch) = [] of RecordBatch)
-      @batches = batches
+      @batches = Array(RecordBatch?).new(batches.size) { |i| batches[i] }
     end
 
     # Creates an `ArrayBatchStream` retaining handles to `batches` so the caller
@@ -70,6 +70,7 @@ module Arrow
       return nil if @closed
       if @index < @batches.size
         b = @batches[@index]
+        @batches[@index] = nil
         @index += 1
         return b
       end
@@ -86,18 +87,15 @@ module Arrow
     def drain_remaining_batches : Array(RecordBatch)
       return [] of RecordBatch if @closed
       @closed = true
-      remaining = if @index == 0
-                    out = @batches
-                    @batches = [] of RecordBatch
-                    out
-                  elsif @index < @batches.size
-                    out = @batches[@index..]
-                    @batches.clear
-                    out
-                  else
-                    @batches.clear
-                    [] of RecordBatch
-                  end
+      remaining = Array(RecordBatch).new(@batches.size - @index)
+      while @index < @batches.size
+        if b = @batches[@index]
+          remaining << b
+          @batches[@index] = nil
+        end
+        @index += 1
+      end
+      @batches.clear
       @index = 0
       remaining
     end
@@ -106,7 +104,10 @@ module Arrow
       return if @closed
       @closed = true
       while @index < @batches.size
-        @batches[@index].release
+        if b = @batches[@index]
+          @batches[@index] = nil
+          b.release
+        end
         @index += 1
       end
       @batches.clear

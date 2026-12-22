@@ -30,6 +30,8 @@ module Arrow
       end
 
       expected_rows = physical_row_count || (@columns.empty? ? 0 : @columns[0].length)
+      raise ArgumentError.new("Negative RecordBatch physical_row_count: #{expected_rows}") if expected_rows < 0
+
       @columns.each_with_index do |col, idx|
         unless col.length == expected_rows
           raise SchemaError.new(
@@ -53,6 +55,18 @@ module Arrow
         end
       end
       @physical_row_count = expected_rows
+    end
+
+    # Internal fast constructor for already-validated transformations (`retain`,
+    # `slice`, `with_selection`) skipping redundant schema & null-count checks.
+    protected def initialize(
+      *,
+      unchecked_schema @schema : Schema,
+      @columns : Array(ColumnArray),
+      @physical_row_count : Int32,
+      @selection : SelectionVector? = nil,
+      @ops : Int8Array? = nil,
+    )
     end
 
     def changelog? : Bool
@@ -81,6 +95,9 @@ module Arrow
     end
 
     def [](index : Int32) : ColumnArray
+      if index < 0 || index >= @columns.size
+        raise IndexOutOfBoundsError.new("Column index #{index} out of bounds for RecordBatch width #{@columns.size}")
+      end
       @columns[index]
     end
 
@@ -96,8 +113,24 @@ module Arrow
     # Zero-copy column projection reusing a caller-provided precomputed `Schema`.
     def project_with_schema(indices : Array(Int32), target_schema : Schema) : RecordBatch
       new_cols = Array(ColumnArray).new(indices.size)
-      indices.each { |i| new_cols << @columns[i].retain }
-      RecordBatch.new(target_schema, new_cols, @physical_row_count, @selection.try(&.retain), @ops.try(&.retain))
+      new_sel : SelectionVector? = nil
+      new_ops : Int8Array? = nil
+      begin
+        indices.each do |i|
+          if i < 0 || i >= @columns.size
+            raise IndexOutOfBoundsError.new("Projection index #{i} out of bounds for RecordBatch width #{@columns.size}")
+          end
+          new_cols << @columns[i].retain
+        end
+        new_sel = @selection.try(&.retain)
+        new_ops = @ops.try(&.retain)
+        RecordBatch.new(target_schema, new_cols, @physical_row_count, new_sel, new_ops)
+      rescue ex
+        new_ops.try(&.release)
+        new_sel.try(&.release)
+        new_cols.each(&.release)
+        raise ex
+      end
     end
 
     # Zero-copy filter attachment. If this batch already carries a
@@ -111,25 +144,90 @@ module Arrow
                 else
                   sel.retain
                 end
-      RecordBatch.new(@schema, @columns.map(&.retain), @physical_row_count, new_sel, @ops.try(&.retain))
+      new_cols = Array(ColumnArray).new(@columns.size)
+      new_ops : Int8Array? = nil
+      begin
+        @columns.each { |c| new_cols << c.retain }
+        new_ops = @ops.try(&.retain)
+        RecordBatch.new(
+          unchecked_schema: @schema,
+          columns: new_cols,
+          physical_row_count: @physical_row_count,
+          selection: new_sel,
+          ops: new_ops
+        )
+      rescue ex
+        new_ops.try(&.release)
+        new_cols.each(&.release)
+        new_sel.release
+        raise ex
+      end
     end
 
     # Zero-copy logical row slice.
     def slice(offset : Int32, len : Int32) : RecordBatch
-      if offset < 0 || len < 0 || offset + len > row_count
-        raise IndexOutOfBoundsError.new("RecordBatch slice [#{offset}, #{offset + len}) out of bounds for row_count #{row_count}")
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > row_count.to_i64
+        raise IndexOutOfBoundsError.new(
+          "RecordBatch slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for row_count #{row_count}"
+        )
       end
 
-      if sel = @selection
-        RecordBatch.new(@schema, @columns.map(&.retain), @physical_row_count, sel.slice(offset, len), @ops.try(&.retain))
-      else
-        RecordBatch.new(@schema, @columns.map(&.slice(offset, len)), len, nil, @ops.try(&.slice(offset, len)))
+      new_cols = Array(ColumnArray).new(@columns.size)
+      new_sel : SelectionVector? = nil
+      new_ops : Int8Array? = nil
+      begin
+        if sel = @selection
+          @columns.each { |c| new_cols << c.retain }
+          new_sel = sel.slice(offset, len)
+          new_ops = @ops.try(&.retain)
+          RecordBatch.new(
+            unchecked_schema: @schema,
+            columns: new_cols,
+            physical_row_count: @physical_row_count,
+            selection: new_sel,
+            ops: new_ops
+          )
+        else
+          @columns.each { |c| new_cols << c.slice(offset, len) }
+          new_ops = @ops.try(&.slice(offset, len))
+          RecordBatch.new(
+            unchecked_schema: @schema,
+            columns: new_cols,
+            physical_row_count: len,
+            selection: nil,
+            ops: new_ops
+          )
+        end
+      rescue ex
+        new_ops.try(&.release)
+        new_sel.try(&.release)
+        new_cols.each(&.release)
+        raise ex
       end
     end
 
     # Retains a new handle sharing all underlying off-GC buffers.
     def retain : RecordBatch
-      RecordBatch.new(@schema, @columns.map(&.retain), @physical_row_count, @selection.try(&.retain), @ops.try(&.retain))
+      new_cols = Array(ColumnArray).new(@columns.size)
+      new_sel : SelectionVector? = nil
+      new_ops : Int8Array? = nil
+      begin
+        @columns.each { |c| new_cols << c.retain }
+        new_sel = @selection.try(&.retain)
+        new_ops = @ops.try(&.retain)
+        RecordBatch.new(
+          unchecked_schema: @schema,
+          columns: new_cols,
+          physical_row_count: @physical_row_count,
+          selection: new_sel,
+          ops: new_ops
+        )
+      rescue ex
+        new_ops.try(&.release)
+        new_sel.try(&.release)
+        new_cols.each(&.release)
+        raise ex
+      end
     end
 
     # Deterministically releases all underlying off-GC buffers.

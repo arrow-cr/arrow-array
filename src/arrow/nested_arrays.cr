@@ -30,18 +30,22 @@ module Arrow
     )
       raise ArgumentError.new("Negative ListArray length: #{@length}") if @length < 0
       raise ArgumentError.new("Negative ListArray offset: #{@offset}") if @offset < 0
-      needed_bytes = (@offset + @length + 1) * sizeof(Int32)
+      needed_bytes = (@offset.to_i64 + @length.to_i64 + 1_i64) * sizeof(Int32).to_i64
       if @offsets.byte_length < needed_bytes
         raise ArgumentError.new(
           "ListArray offsets buffer too small: #{@offsets.byte_length} bytes, need #{needed_bytes}"
         )
       end
+      if (v = @validity) && v.length != @length
+        raise ArgumentError.new("ListArray validity length #{v.length} != length #{@length}")
+      end
       @data_type = data_type || DataType.list(@values.data_type)
     end
 
+    # Pointer to logical offset 0 of this (possibly sliced) ListArray.
     @[AlwaysInline]
     def offsets_ptr : Pointer(Int32)
-      @offsets.as_ptr(Int32)
+      @offsets.as_ptr(Int32) + @offset
     end
 
     # Returns the `{start_index, end_index}` range into `#values` for logical row `i`.
@@ -50,14 +54,17 @@ module Arrow
         raise IndexOutOfBoundsError.new("Index #{i} out of bounds for ListArray length #{@length}")
       end
       ptr = offsets_ptr
-      {ptr[@offset + i], ptr[@offset + i + 1]}
+      {ptr[i], ptr[i + 1]}
     end
 
     # Number of elements in list at row `i` (0 for null or empty list).
     def list_length(i : Int32) : Int32
+      if i < 0 || i >= @length
+        raise IndexOutOfBoundsError.new("Index #{i} out of bounds for ListArray length #{@length}")
+      end
       return 0 if null?(i)
-      s, e = value_range(i)
-      e - s
+      ptr = offsets_ptr
+      ptr[i + 1] - ptr[i]
     end
 
     # Returns a zero-copy slice of `#values` for row `i`.
@@ -79,30 +86,43 @@ module Arrow
 
     # Zero-copy logical slice sharing offsets, values, and validity buffers.
     def slice(offset : Int32, len : Int32) : ListArray
-      if offset < 0 || len < 0 || offset + len > @length
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new(
-          "ListArray slice [#{offset}, #{offset + len}) out of bounds for length #{@length}"
+          "ListArray slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}"
         )
       end
-      ListArray.new(
-        @offsets.retain,
-        @values.retain,
-        len,
-        @validity.try(&.slice(offset, len)),
-        @offset + offset,
-        @data_type
-      )
+      new_offset = @offset.to_i64 + offset.to_i64
+      raise OverflowError.new("ListArray offset #{new_offset} exceeds Int32::MAX") if new_offset > Int32::MAX
+
+      ret_offsets = @offsets.retain
+      ret_values : ColumnArray? = nil
+      sliced_valid : ValidityBitmap? = nil
+      begin
+        ret_values = @values.retain
+        sliced_valid = @validity.try(&.slice(offset, len))
+        ListArray.new(ret_offsets, ret_values, len, sliced_valid, new_offset.to_i32, @data_type)
+      rescue ex
+        sliced_valid.try(&.release)
+        ret_values.try(&.release)
+        ret_offsets.release
+        raise ex
+      end
     end
 
     def retain : ListArray
-      ListArray.new(
-        @offsets.retain,
-        @values.retain,
-        @length,
-        @validity.try(&.retain),
-        @offset,
-        @data_type
-      )
+      ret_offsets = @offsets.retain
+      ret_values : ColumnArray? = nil
+      ret_valid : ValidityBitmap? = nil
+      begin
+        ret_values = @values.retain
+        ret_valid = @validity.try(&.retain)
+        ListArray.new(ret_offsets, ret_values, @length, ret_valid, @offset, @data_type)
+      rescue ex
+        ret_valid.try(&.release)
+        ret_values.try(&.release)
+        ret_offsets.release
+        raise ex
+      end
     end
 
     def release : Nil
@@ -117,8 +137,9 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : ListArray
       list_builder = ListArrayBuilder.new(lists.size, pool: pool)
-      val_builder = PrimitiveArrayBuilder(Int64).new(lists.size * 2, pool: pool)
+      val_builder : PrimitiveArrayBuilder(Int64)? = nil
       begin
+        val_builder = PrimitiveArrayBuilder(Int64).new(lists.size * 2, pool: pool)
         lists.each do |sub|
           if sub.nil?
             list_builder.append_null
@@ -136,7 +157,7 @@ module Arrow
         end
       rescue ex
         list_builder.release
-        val_builder.release
+        val_builder.try(&.release)
         raise ex
       end
     end
@@ -148,8 +169,9 @@ module Arrow
       element_name : String = "item",
     ) : ListArray
       list_builder = ListArrayBuilder.new(lists.size, pool: pool)
-      val_builder = PrimitiveArrayBuilder(UInt64).new(lists.size * 2, pool: pool)
+      val_builder : PrimitiveArrayBuilder(UInt64)? = nil
       begin
+        val_builder = PrimitiveArrayBuilder(UInt64).new(lists.size * 2, pool: pool)
         lists.each do |sub|
           if sub.nil?
             list_builder.append_null
@@ -167,7 +189,7 @@ module Arrow
         end
       rescue ex
         list_builder.release
-        val_builder.release
+        val_builder.try(&.release)
         raise ex
       end
     end
@@ -179,8 +201,9 @@ module Arrow
       element_name : String = "item",
     ) : ListArray
       list_builder = ListArrayBuilder.new(lists.size, pool: pool)
-      val_builder = PrimitiveArrayBuilder(Float64).new(lists.size * 2, pool: pool)
+      val_builder : PrimitiveArrayBuilder(Float64)? = nil
       begin
+        val_builder = PrimitiveArrayBuilder(Float64).new(lists.size * 2, pool: pool)
         lists.each do |sub|
           if sub.nil?
             list_builder.append_null
@@ -198,7 +221,7 @@ module Arrow
         end
       rescue ex
         list_builder.release
-        val_builder.release
+        val_builder.try(&.release)
         raise ex
       end
     end
@@ -209,8 +232,9 @@ module Arrow
       pool : MemoryPool = MemoryPool.default,
     ) : ListArray
       list_builder = ListArrayBuilder.new(lists.size, pool: pool)
-      val_builder = Utf8ViewArrayBuilder.new(lists.size * 2, pool: pool)
+      val_builder : Utf8ViewArrayBuilder? = nil
       begin
+        val_builder = Utf8ViewArrayBuilder.new(lists.size * 2, pool: pool)
         lists.each do |sub|
           if sub.nil?
             list_builder.append_null
@@ -228,7 +252,7 @@ module Arrow
         end
       rescue ex
         list_builder.release
-        val_builder.release
+        val_builder.try(&.release)
         raise ex
       end
     end
@@ -242,42 +266,59 @@ module Arrow
     getter current_offset : Int32 = 0
     getter pool : MemoryPool
 
-    @offsets : BufferBuilder
+    @offsets : TypedBufferBuilder(Int32)
     @validity : ValidityBitmapBuilder
 
     def initialize(initial_capacity : Int32 = 64, @pool : MemoryPool = MemoryPool.default)
-      @offsets = BufferBuilder.new((initial_capacity + 1) * sizeof(Int32), pool: @pool)
+      raise ArgumentError.new("Negative ListArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
+      cap = initial_capacity < Int32::MAX ? initial_capacity + 1 : Int32::MAX
+      @offsets = TypedBufferBuilder(Int32).new(cap, pool: @pool)
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
-      @offsets.append_value(0_i32)
+      @offsets.append(0_i32)
     end
 
     @[AlwaysInline]
     def append_list(element_count : Int32) : Nil
       raise ArgumentError.new("Negative list element_count: #{element_count}") if element_count < 0
-      @current_offset += element_count
-      @offsets.append_value(@current_offset)
+      @offsets.append(0_i32) if @offsets.empty?
+      next_offset = @current_offset.to_i64 + element_count.to_i64
+      raise OverflowError.new("ListArray offset #{next_offset} exceeds Int32::MAX") if next_offset > Int32::MAX
+      @current_offset = next_offset.to_i32
+      @offsets.append(@current_offset)
       @validity.append(true)
       @length += 1
     end
 
     @[AlwaysInline]
     def append_null : Nil
-      @offsets.append_value(@current_offset)
+      @offsets.append(0_i32) if @offsets.empty?
+      @offsets.append(@current_offset)
       @validity.append(false)
       @length += 1
     end
 
     # Transfers ownership of `values` into the newly constructed `ListArray`.
+    # Builder may be safely reused after `#finish` without allocating until next append/finish.
     def finish(values : ColumnArray, data_type : DataType? = nil) : ListArray
       if values.length < @current_offset
         raise ArgumentError.new(
           "ListArray values length #{values.length} is smaller than final offset #{@current_offset}"
         )
       end
+      @offsets.append(0_i32) if @offsets.empty?
       len = @length
       @length = 0
       @current_offset = 0
-      ListArray.new(@offsets.finish, values, len, @validity.finish, 0, data_type)
+      offsets_buf = @offsets.finish
+      valid : ValidityBitmap? = nil
+      begin
+        valid = @validity.finish
+        ListArray.new(offsets_buf, values, len, valid, 0, data_type)
+      rescue ex
+        valid.try(&.release)
+        offsets_buf.release
+        raise ex
+      end
     end
 
     def release : Nil
@@ -302,12 +343,13 @@ module Arrow
     @name_to_index : Hash(String, Int32)
 
     def initialize(
-      @field_names : Array(String),
+      field_names : Array(String),
       @children : Array(ColumnArray),
       length : Int32? = nil,
       @validity : ValidityBitmap? = nil,
       data_type : DataType? = nil,
     )
+      @field_names = field_names.dup
       unless @field_names.size == @children.size
         raise SchemaError.new(
           "StructArray field_names count (#{@field_names.size}) != children count (#{@children.size})"
@@ -315,6 +357,7 @@ module Arrow
       end
 
       expected_len = length || (@children.empty? ? 0 : @children[0].length)
+      raise ArgumentError.new("Negative StructArray length: #{expected_len}") if expected_len < 0
       @children.each_with_index do |c, idx|
         unless c.length == expected_len
           raise SchemaError.new(
@@ -340,6 +383,19 @@ module Arrow
       end
     end
 
+    # Internal constructor sharing immutable `@field_names` and `@name_to_index`
+    # across zero-copy `slice` and `retain` handles.
+    protected def initialize(
+      *,
+      shared_field_names @field_names : Array(String),
+      shared_name_to_index @name_to_index : Hash(String, Int32),
+      @children : Array(ColumnArray),
+      @length : Int32,
+      @validity : ValidityBitmap?,
+      @data_type : DataType,
+    )
+    end
+
     def field_count : Int32
       @children.size
     end
@@ -352,39 +408,59 @@ module Arrow
     end
 
     def child(idx : Int32) : ColumnArray
+      if idx < 0 || idx >= @children.size
+        raise IndexOutOfBoundsError.new(
+          "StructArray child index #{idx} out of bounds for #{@children.size} fields"
+        )
+      end
       @children[idx]
     end
 
     def slice(offset : Int32, len : Int32) : StructArray
-      if offset < 0 || len < 0 || offset + len > @length
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new(
-          "StructArray slice [#{offset}, #{offset + len}) out of bounds for length #{@length}"
+          "StructArray slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}"
         )
       end
       sliced_children = Array(ColumnArray).new(@children.size)
+      sliced_valid : ValidityBitmap? = nil
       begin
         @children.each { |c| sliced_children << c.slice(offset, len) }
+        sliced_valid = @validity.try(&.slice(offset, len))
         StructArray.new(
-          @field_names.dup,
-          sliced_children,
-          len,
-          @validity.try(&.slice(offset, len)),
-          @data_type
+          shared_field_names: @field_names,
+          shared_name_to_index: @name_to_index,
+          children: sliced_children,
+          length: len,
+          validity: sliced_valid,
+          data_type: @data_type
         )
       rescue ex
+        sliced_valid.try(&.release)
         sliced_children.each(&.release)
         raise ex
       end
     end
 
     def retain : StructArray
-      StructArray.new(
-        @field_names.dup,
-        @children.map(&.retain),
-        @length,
-        @validity.try(&.retain),
-        @data_type
-      )
+      retained_children = Array(ColumnArray).new(@children.size)
+      ret_valid : ValidityBitmap? = nil
+      begin
+        @children.each { |c| retained_children << c.retain }
+        ret_valid = @validity.try(&.retain)
+        StructArray.new(
+          shared_field_names: @field_names,
+          shared_name_to_index: @name_to_index,
+          children: retained_children,
+          length: @length,
+          validity: ret_valid,
+          data_type: @data_type
+        )
+      rescue ex
+        ret_valid.try(&.release)
+        retained_children.each(&.release)
+        raise ex
+      end
     end
 
     def release : Nil
@@ -404,10 +480,11 @@ module Arrow
     @validity : ValidityBitmapBuilder
 
     def initialize(
-      @field_names : Array(String),
+      field_names : Array(String),
       initial_capacity : Int32 = 64,
       @pool : MemoryPool = MemoryPool.default,
     )
+      @field_names = field_names.dup
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
     end
 
@@ -431,7 +508,13 @@ module Arrow
     def finish(children : Array(ColumnArray), data_type : DataType? = nil) : StructArray
       len = @length
       @length = 0
-      StructArray.new(@field_names.dup, children, len, @validity.finish, data_type)
+      valid = @validity.finish
+      begin
+        StructArray.new(@field_names, children, len, valid, data_type)
+      rescue ex
+        valid.try(&.release)
+        raise ex
+      end
     end
 
     def release : Nil
@@ -468,11 +551,14 @@ module Arrow
       unless @entries.field_count == 2
         raise SchemaError.new("MapArray entries StructArray must have 2 fields (key, value), got #{@entries.field_count}")
       end
-      needed_bytes = (@offset + @length + 1) * sizeof(Int32)
+      needed_bytes = (@offset.to_i64 + @length.to_i64 + 1_i64) * sizeof(Int32).to_i64
       if @offsets.byte_length < needed_bytes
         raise ArgumentError.new(
           "MapArray offsets buffer too small: #{@offsets.byte_length} bytes, need #{needed_bytes}"
         )
+      end
+      if (v = @validity) && v.length != @length
+        raise ArgumentError.new("MapArray validity length #{v.length} != length #{@length}")
       end
       @data_type = data_type || DataType.map(
         @entries.child(0).data_type,
@@ -482,9 +568,10 @@ module Arrow
       )
     end
 
+    # Pointer to logical offset 0 of this (possibly sliced) MapArray.
     @[AlwaysInline]
     def offsets_ptr : Pointer(Int32)
-      @offsets.as_ptr(Int32)
+      @offsets.as_ptr(Int32) + @offset
     end
 
     def keys : ColumnArray
@@ -500,7 +587,7 @@ module Arrow
         raise IndexOutOfBoundsError.new("Index #{i} out of bounds for MapArray length #{@length}")
       end
       ptr = offsets_ptr
-      {ptr[@offset + i], ptr[@offset + i + 1]}
+      {ptr[i], ptr[i + 1]}
     end
 
     def value_range(i : Int32) : {Int32, Int32}
@@ -508,9 +595,12 @@ module Arrow
     end
 
     def map_length(i : Int32) : Int32
+      if i < 0 || i >= @length
+        raise IndexOutOfBoundsError.new("Index #{i} out of bounds for MapArray length #{@length}")
+      end
       return 0 if null?(i)
-      s, e = entry_range(i)
-      e - s
+      ptr = offsets_ptr
+      ptr[i + 1] - ptr[i]
     end
 
     # Returns a zero-copy slice of `#entries` for row `i`.
@@ -539,30 +629,43 @@ module Arrow
     end
 
     def slice(offset : Int32, len : Int32) : MapArray
-      if offset < 0 || len < 0 || offset + len > @length
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new(
-          "MapArray slice [#{offset}, #{offset + len}) out of bounds for length #{@length}"
+          "MapArray slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}"
         )
       end
-      MapArray.new(
-        @offsets.retain,
-        @entries.retain,
-        len,
-        @validity.try(&.slice(offset, len)),
-        @offset + offset,
-        @data_type
-      )
+      new_offset = @offset.to_i64 + offset.to_i64
+      raise OverflowError.new("MapArray offset #{new_offset} exceeds Int32::MAX") if new_offset > Int32::MAX
+
+      ret_offsets = @offsets.retain
+      ret_entries : StructArray? = nil
+      sliced_valid : ValidityBitmap? = nil
+      begin
+        ret_entries = @entries.retain
+        sliced_valid = @validity.try(&.slice(offset, len))
+        MapArray.new(ret_offsets, ret_entries, len, sliced_valid, new_offset.to_i32, @data_type)
+      rescue ex
+        sliced_valid.try(&.release)
+        ret_entries.try(&.release)
+        ret_offsets.release
+        raise ex
+      end
     end
 
     def retain : MapArray
-      MapArray.new(
-        @offsets.retain,
-        @entries.retain,
-        @length,
-        @validity.try(&.retain),
-        @offset,
-        @data_type
-      )
+      ret_offsets = @offsets.retain
+      ret_entries : StructArray? = nil
+      ret_valid : ValidityBitmap? = nil
+      begin
+        ret_entries = @entries.retain
+        ret_valid = @validity.try(&.retain)
+        MapArray.new(ret_offsets, ret_entries, @length, ret_valid, @offset, @data_type)
+      rescue ex
+        ret_valid.try(&.release)
+        ret_entries.try(&.release)
+        ret_offsets.release
+        raise ex
+      end
     end
 
     def release : Nil
@@ -578,42 +681,59 @@ module Arrow
     getter current_offset : Int32 = 0
     getter pool : MemoryPool
 
-    @offsets : BufferBuilder
+    @offsets : TypedBufferBuilder(Int32)
     @validity : ValidityBitmapBuilder
 
     def initialize(initial_capacity : Int32 = 64, @pool : MemoryPool = MemoryPool.default)
-      @offsets = BufferBuilder.new((initial_capacity + 1) * sizeof(Int32), pool: @pool)
+      raise ArgumentError.new("Negative MapArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
+      cap = initial_capacity < Int32::MAX ? initial_capacity + 1 : Int32::MAX
+      @offsets = TypedBufferBuilder(Int32).new(cap, pool: @pool)
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
-      @offsets.append_value(0_i32)
+      @offsets.append(0_i32)
     end
 
     @[AlwaysInline]
     def append_map(entry_count : Int32) : Nil
       raise ArgumentError.new("Negative map entry_count: #{entry_count}") if entry_count < 0
-      @current_offset += entry_count
-      @offsets.append_value(@current_offset)
+      @offsets.append(0_i32) if @offsets.empty?
+      next_offset = @current_offset.to_i64 + entry_count.to_i64
+      raise OverflowError.new("MapArray offset #{next_offset} exceeds Int32::MAX") if next_offset > Int32::MAX
+      @current_offset = next_offset.to_i32
+      @offsets.append(@current_offset)
       @validity.append(true)
       @length += 1
     end
 
     @[AlwaysInline]
     def append_null : Nil
-      @offsets.append_value(@current_offset)
+      @offsets.append(0_i32) if @offsets.empty?
+      @offsets.append(@current_offset)
       @validity.append(false)
       @length += 1
     end
 
     # Transfers ownership of `entries` (`StructArray<key, value>`) into the new `MapArray`.
+    # Builder may be safely reused after `#finish` without allocating until next append/finish.
     def finish(entries : StructArray, data_type : DataType? = nil) : MapArray
       if entries.length < @current_offset
         raise ArgumentError.new(
           "MapArray entries length #{entries.length} is smaller than final offset #{@current_offset}"
         )
       end
+      @offsets.append(0_i32) if @offsets.empty?
       len = @length
       @length = 0
       @current_offset = 0
-      MapArray.new(@offsets.finish, entries, len, @validity.finish, 0, data_type)
+      offsets_buf = @offsets.finish
+      valid : ValidityBitmap? = nil
+      begin
+        valid = @validity.finish
+        MapArray.new(offsets_buf, entries, len, valid, 0, data_type)
+      rescue ex
+        valid.try(&.release)
+        offsets_buf.release
+        raise ex
+      end
     end
 
     # Convenience finish transferring ownership of separate `keys` and `values` arrays.
@@ -657,7 +777,14 @@ module Arrow
       validity : ValidityBitmap? = nil,
       data_type : DataType? = nil,
     )
-      @validity = if validity
+      if (v = validity) && v.length != @keys.length
+        raise ArgumentError.new("DictionaryArray validity length #{v.length} != keys length #{@keys.length}")
+      end
+      @validity = if validity && (kv = @keys.validity)
+                    combined = validity.bitwise_and(kv, @keys.values.pool)
+                    validity.release
+                    combined
+                  elsif validity
                     validity
                   elsif kv = @keys.validity
                     kv.retain
@@ -665,6 +792,17 @@ module Arrow
                     nil
                   end
       @data_type = data_type || DataType.dictionary(@keys.data_type, @values.data_type)
+    end
+
+    # Internal constructor for `slice` and `retain` where `@validity` already
+    # reflects any combined key validity without recomputing `bitwise_and`.
+    protected def initialize(
+      *,
+      internal_keys @keys : Int32Array,
+      @values : ColumnArray,
+      @validity : ValidityBitmap?,
+      @data_type : DataType,
+    )
     end
 
     def length : Int32
@@ -684,7 +822,7 @@ module Arrow
     end
 
     # Returns the decoded `String` at row `i` (requires `values` to be a `Utf8ViewArray`).
-    # Raises if row `i` is null; use `#value_string_at?` for nullable access.
+    # Raises if row `i` is null or dictionary value at key is null; use `#value_string_at?` for nullable access.
     def value_string_at(i : Int32) : String
       if i < 0 || i >= length
         raise IndexOutOfBoundsError.new("Index #{i} out of bounds for DictionaryArray length #{length}")
@@ -692,10 +830,14 @@ module Arrow
       raise ArgumentError.new("Row #{i} is null in DictionaryArray") if null?(i)
       dict = @values.as(Utf8ViewArray)
       k = @keys.raw_value(i)
+      if k < 0 || k >= dict.length
+        raise IndexOutOfBoundsError.new("Dictionary key #{k} out of bounds for dictionary size #{dict.length}")
+      end
+      raise ArgumentError.new("Dictionary value at key #{k} is null") if dict.null?(k)
       String.new(dict.raw_bytes(k))
     end
 
-    # Nullable string lookup at row `i`.
+    # Nullable string lookup at row `i` (returns `nil` for both key-level and value-level nulls).
     def value_string_at?(i : Int32) : String?
       if i < 0 || i >= length
         raise IndexOutOfBoundsError.new("Index #{i} out of bounds for DictionaryArray length #{length}")
@@ -703,22 +845,32 @@ module Arrow
       return nil if null?(i)
       dict = @values.as(Utf8ViewArray)
       k = @keys.raw_value(i)
+      if k < 0 || k >= dict.length
+        raise IndexOutOfBoundsError.new("Dictionary key #{k} out of bounds for dictionary size #{dict.length}")
+      end
+      return nil if dict.null?(k)
       String.new(dict.raw_bytes(k))
     end
 
     # Dictionary-encodes a `Utf8ViewArray` into a `DictionaryArray`.
     # Deduplicates strings via zero-copy `Bytes` hashing against the input buffers.
+    # Places validity on `keys` per the Arrow columnar specification.
     def self.encode(
       utf8_array : Utf8ViewArray,
       pool : MemoryPool = MemoryPool.default,
     ) : DictionaryArray
       len = utf8_array.length
-      keys_buf = AlignedBuffer.allocate(len * sizeof(Int32), pool: pool, zero: false)
-      keys_ptr = keys_buf.as_ptr(Int32)
-      dict_builder = Utf8ViewArrayBuilder.new(Math.min(len, 256), pool: pool)
-      dict_map = Hash(Bytes, Int32).new
+      keys_buf : AlignedBuffer? = AlignedBuffer.allocate(len.to_i64 * sizeof(Int32).to_i64, pool: pool, zero: false)
+      dict_builder : Utf8ViewArrayBuilder? = nil
+      keys_arr : Int32Array? = nil
+      dict_values : Utf8ViewArray? = nil
+      valid_bm : ValidityBitmap? = nil
 
       begin
+        keys_ptr = keys_buf.not_nil!.as_ptr(Int32)
+        dict_builder = Utf8ViewArrayBuilder.new(Math.min(len, 256), pool: pool)
+        dict_map = Hash(Bytes, Int32).new
+
         next_id = 0_i32
         len.times do |i|
           if utf8_array.null?(i)
@@ -737,43 +889,95 @@ module Arrow
           end
         end
 
-        keys_arr = Int32Array.new(keys_buf, len, nil)
-        dict_values = dict_builder.finish
         valid_bm = utf8_array.validity.try(&.retain)
-        DictionaryArray.new(keys_arr, dict_values, valid_bm)
+        kb = keys_buf.not_nil!
+        keys_buf = nil
+        keys_arr = Int32Array.new(kb, len, valid_bm)
+        valid_bm = nil
+        dict_values = dict_builder.finish
+        DictionaryArray.new(keys_arr, dict_values)
       rescue ex
-        keys_buf.release
-        dict_builder.release
+        dict_values.try(&.release)
+        keys_arr.try(&.release)
+        valid_bm.try(&.release)
+        keys_buf.try(&.release)
+        dict_builder.try(&.release)
         raise ex
       end
     end
 
     # Decodes this `DictionaryArray` back into a dense `Utf8ViewArray`.
     # Retains dictionary data buffers zero-copy and gathers 16-byte `StringView` slots.
+    # Handles both key-level and dictionary value-level nulls.
     def decode_utf8(pool : MemoryPool = MemoryPool.default) : Utf8ViewArray
       dict = @values.as(Utf8ViewArray)
       len = length
-      out_views = AlignedBuffer.allocate(len * sizeof(StringView), pool: pool, zero: false)
-      out_ptr = out_views.as_ptr(StringView)
-      dict_views = dict.views_ptr
-      keys_ptr = @keys.values_ptr
+      dict_len = dict.length
+      out_views = AlignedBuffer.allocate(len.to_i64 * sizeof(StringView).to_i64, pool: pool, zero: false)
+      retained_data = Array(AlignedBuffer).new(dict.data_buffers.size)
+      out_valid : ValidityBitmap? = nil
+      vb : ValidityBitmapBuilder? = nil
 
-      if v = @validity
-        len.times do |i|
-          if v.valid?(i)
-            out_ptr[i] = dict_views[keys_ptr[i]]
-          else
-            out_ptr[i] = StringView.new
+      begin
+        out_ptr = out_views.as_ptr(StringView)
+        dict_views = dict.views_ptr
+        keys_ptr = @keys.values_ptr
+        key_valid = @validity
+        dict_valid = dict.validity
+
+        if dict_valid
+          vb = ValidityBitmapBuilder.new(len, pool: pool)
+          len.times do |i|
+            if key_valid && key_valid.null?(i)
+              out_ptr[i] = StringView.new
+              vb.append(false)
+            else
+              k = keys_ptr[i]
+              if k < 0 || k >= dict_len
+                raise IndexOutOfBoundsError.new("Dictionary key #{k} out of bounds for dictionary size #{dict_len}")
+              end
+              if dict_valid.null?(k)
+                out_ptr[i] = StringView.new
+                vb.append(false)
+              else
+                out_ptr[i] = dict_views[k]
+                vb.append(true)
+              end
+            end
+          end
+          out_valid = vb.finish
+        elsif key_valid
+          len.times do |i|
+            if key_valid.valid?(i)
+              k = keys_ptr[i]
+              if k < 0 || k >= dict_len
+                raise IndexOutOfBoundsError.new("Dictionary key #{k} out of bounds for dictionary size #{dict_len}")
+              end
+              out_ptr[i] = dict_views[k]
+            else
+              out_ptr[i] = StringView.new
+            end
+          end
+          out_valid = key_valid.retain
+        else
+          len.times do |i|
+            k = keys_ptr[i]
+            if k < 0 || k >= dict_len
+              raise IndexOutOfBoundsError.new("Dictionary key #{k} out of bounds for dictionary size #{dict_len}")
+            end
+            out_ptr[i] = dict_views[k]
           end
         end
-      else
-        len.times do |i|
-          out_ptr[i] = dict_views[keys_ptr[i]]
-        end
-      end
 
-      retained_data = dict.data_buffers.map(&.retain)
-      Utf8ViewArray.new(out_views, retained_data, len, @validity.try(&.retain))
+        dict.data_buffers.each { |b| retained_data << b.retain }
+        Utf8ViewArray.new(out_views, retained_data, len, out_valid)
+      rescue ex
+        out_valid.try(&.release)
+        vb.try(&.release)
+        retained_data.each(&.release)
+        out_views.release
+        raise ex
+      end
     end
 
     # Estimated uncompressed bytes / dictionary-encoded bytes ratio (> 1.0 indicates savings).
@@ -785,18 +989,25 @@ module Arrow
       when Utf8ViewArray
         keys_ptr = @keys.values_ptr
         dict_views = vals.views_ptr
+        dict_len = vals.length
 
         # Uncompressed Utf8View footprint: 16-byte view per row + outline bytes (> 12B)
         uncompressed = n.to_f64 * sizeof(StringView)
         n.times do |i|
           next if null?(i)
-          str_len = dict_views[keys_ptr[i]].length
+          k = keys_ptr[i]
+          if k < 0 || k >= dict_len
+            raise IndexOutOfBoundsError.new("Dictionary key #{k} out of bounds for dictionary size #{dict_len}")
+          end
+          next if vals.null?(k)
+          str_len = dict_views[k].length
           uncompressed += str_len if str_len > StringView::INLINE_MAX_LEN
         end
 
         # Encoded footprint: Int32 keys + unique dictionary views + unique outline bytes
-        encoded = n.to_f64 * sizeof(Int32) + vals.length.to_f64 * sizeof(StringView)
-        vals.length.times do |d|
+        encoded = n.to_f64 * sizeof(Int32) + dict_len.to_f64 * sizeof(StringView)
+        dict_len.times do |d|
+          next if vals.null?(d)
           str_len = dict_views[d].length
           encoded += str_len if str_len > StringView::INLINE_MAX_LEN
         end
@@ -811,26 +1022,50 @@ module Arrow
     end
 
     def slice(offset : Int32, len : Int32) : DictionaryArray
-      if offset < 0 || len < 0 || offset + len > length
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > length.to_i64
         raise IndexOutOfBoundsError.new(
-          "DictionaryArray slice [#{offset}, #{offset + len}) out of bounds for length #{length}"
+          "DictionaryArray slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{length}"
         )
       end
-      DictionaryArray.new(
-        @keys.slice(offset, len),
-        @values.retain,
-        @validity.try(&.slice(offset, len)),
-        @data_type
-      )
+      sliced_keys = @keys.slice(offset, len)
+      ret_values : ColumnArray? = nil
+      sliced_valid : ValidityBitmap? = nil
+      begin
+        ret_values = @values.retain
+        sliced_valid = @validity.try(&.slice(offset, len))
+        DictionaryArray.new(
+          internal_keys: sliced_keys,
+          values: ret_values,
+          validity: sliced_valid,
+          data_type: @data_type
+        )
+      rescue ex
+        sliced_valid.try(&.release)
+        ret_values.try(&.release)
+        sliced_keys.release
+        raise ex
+      end
     end
 
     def retain : DictionaryArray
-      DictionaryArray.new(
-        @keys.retain,
-        @values.retain,
-        @validity.try(&.retain),
-        @data_type
-      )
+      ret_keys = @keys.retain
+      ret_values : ColumnArray? = nil
+      ret_valid : ValidityBitmap? = nil
+      begin
+        ret_values = @values.retain
+        ret_valid = @validity.try(&.retain)
+        DictionaryArray.new(
+          internal_keys: ret_keys,
+          values: ret_values,
+          validity: ret_valid,
+          data_type: @data_type
+        )
+      rescue ex
+        ret_valid.try(&.release)
+        ret_values.try(&.release)
+        ret_keys.release
+        raise ex
+      end
     end
 
     def release : Nil

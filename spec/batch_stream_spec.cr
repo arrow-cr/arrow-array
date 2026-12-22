@@ -52,4 +52,20 @@ describe Arrow::BatchStream do
       s3.collect_batches.should be_empty
     end
   end
+
+  it "isolates caller array mutations in ArrayBatchStream" do
+    with_checked_pool do |pool|
+      schema = Arrow::Schema.new([Arrow::Field.new("v", Arrow::DataType.int64, nullable: false)])
+      b1 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64], pool: pool).as(Arrow::ColumnArray)])
+      caller_arr = [b1]
+      stream = Arrow::ArrayBatchStream.new(schema, caller_arr)
+      caller_arr.clear
+
+      got = stream.next_batch.not_nil!
+      got.row_count.should eq(1)
+      got.release
+      stream.next_batch.should be_nil
+      stream.close
+    end
+  end
 end

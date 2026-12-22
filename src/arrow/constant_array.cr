@@ -36,8 +36,8 @@ module Arrow
     end
 
     def slice(offset : Int32, len : Int32) : ConstantArray
-      if offset < 0 || len < 0 || offset + len > @length
-        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset + len}) out of bounds for length #{@length}")
+      if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
+        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
       end
       ConstantArray.new(@value.retain, len)
     end

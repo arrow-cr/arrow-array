@@ -255,4 +255,120 @@ describe "Arrow Arrays & RecordBatch" do
       end
     end
   end
+
+  it "validates StringView bounds, null-safe equals_bytes?, and raw_equals_bytes?" do
+    with_checked_pool do |pool|
+      sizeof(Arrow::StringView).should eq(16)
+      dummy = Bytes[1_u8, 2_u8, 3_u8, 4_u8]
+      expect_raises(ArgumentError) { Arrow::StringView.make_inline(dummy.to_unsafe, -1) }
+      expect_raises(ArgumentError) { Arrow::StringView.make_inline(dummy.to_unsafe, 13) }
+      expect_raises(ArgumentError) { Arrow::StringView.make_outline(dummy.to_unsafe, 3, 0, 0) }
+
+      ub = Arrow::Utf8ViewArrayBuilder.new(4, pool: pool)
+      expect_raises(ArgumentError) { ub.append_with_bytes(-1) { |_| } }
+      ub.append("")
+      ub.append_null
+      ub.append("a-very-long-out-of-line-string-payload")
+      arr = ub.finish
+
+      # NULL slot has length 0 in its StringView, so equals_bytes? MUST return false for ""!
+      arr.equals_bytes?(0, "".to_slice).should be_true
+      arr.equals_bytes?(1, "".to_slice).should be_false
+      arr.equals_bytes?(2, "a-very-long-out-of-line-string-payload".to_slice).should be_true
+      arr.raw_equals_bytes?(2, "a-very-long-out-of-line-string-payload".to_slice).should be_true
+      arr.raw_equals_bytes?(2, "a-very-long-out-of-line-string-DIFFER!".to_slice).should be_false
+      arr.release
+
+      bb = Arrow::BinaryViewArrayBuilder.new(4, pool: pool)
+      bb.append(Bytes.empty)
+      bb.append_null
+      bb.append("long-binary-payload-exceeding-12-bytes".to_slice)
+      bin = bb.finish
+      bin.equals_bytes?(0, Bytes.empty).should be_true
+      bin.equals_bytes?(1, Bytes.empty).should be_false
+      bin.equals_bytes?(2, "long-binary-payload-exceeding-12-bytes".to_slice).should be_true
+      bin.release
+    end
+  end
+
+  it "computes zero-alloc BooleanArray#true_count and CTZ SelectionVector.from_boolean_array for nullable & sliced masks" do
+    with_checked_pool do |pool|
+      items = Array(Bool?).new(250) do |i|
+        if i % 7 == 0
+          nil
+        else
+          i % 3 == 0
+        end
+      end
+      ba = Arrow::BooleanArray.from_nullable(items, pool: pool)
+
+      # Zero extra bytes allocated during true_count
+      peak_before = pool.peak_bytes
+      used_before = pool.used_bytes
+      ba.true_count.should eq(items.count(true))
+      pool.peak_bytes.should eq(peak_before)
+      pool.used_bytes.should eq(used_before)
+
+      sv = Arrow::SelectionVector.from_boolean_array(ba, pool: pool)
+      expected = [] of UInt32
+      items.each_with_index { |v, i| expected << i.to_u32 if v == true }
+      sv.to_slice.to_a.should eq(expected)
+      sv.release
+
+      # Sliced unaligned nullable mask
+      sliced = ba.slice(5, 190)
+      expected_slice = items[5, 190]
+      sliced.true_count.should eq(expected_slice.count(true))
+
+      sv_slice = Arrow::SelectionVector.from_boolean_array(sliced, pool: pool)
+      expected_idx = [] of UInt32
+      expected_slice.each_with_index { |v, i| expected_idx << i.to_u32 if v == true }
+      sv_slice.to_slice.to_a.should eq(expected_idx)
+      sv_slice.release
+
+      # SelectionVector#compose bounds check
+      outer = Arrow::SelectionVector.from_indices([10_u32, 20_u32], pool: pool)
+      bad_inner = Arrow::SelectionVector.from_indices([0_u32, 5_u32], pool: pool)
+      expect_raises(Arrow::IndexOutOfBoundsError) { outer.compose(bad_inner, pool) }
+      bad_inner.release
+      outer.release
+
+      sliced.release
+      ba.release
+    end
+  end
+
+  it "folds whole days in IntervalArrayBuilder DayTime for intervals > 25 days and exposes to_slice" do
+    with_checked_pool do |pool|
+      # 30 days + 500ms in nanoseconds (~2.592e9 ms > Int32::MAX)
+      big_ns = 30_i64 * 86_400_000_000_000_i64 + 500_000_000_i64
+      neg_ns = -(40_i64 * 86_400_000_000_000_i64 + 250_000_000_i64)
+
+      ib = Arrow::IntervalArrayBuilder.new(Arrow::IntervalUnit::DayTime, pool: pool)
+      ib.append(Arrow::IntervalMonthDayNano.new(0, 2, big_ns))
+      ib.append(Arrow::IntervalMonthDayNano.new(0, -1, neg_ns))
+      arr = ib.finish
+      arr.day_time_at(0).should eq(Arrow::IntervalDayTime.new(32, 500))
+      arr.day_time_at(1).should eq(Arrow::IntervalDayTime.new(-41, -250))
+      arr.release
+
+      pa = Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool)
+      pa.to_slice.to_a.should eq([10_i64, 20_i64, 30_i64])
+      pa.release
+
+      da = Arrow::Decimal128Array.from_values([12345_i128, -5_i128], 10, 2, pool: pool)
+      da.to_slice.to_a.should eq([12345_i128, -5_i128])
+      da.format_value(0).should eq("123.45")
+      da.format_value(1).should eq("-0.05")
+      da.release
+
+      # RecordBatch negative index guards
+      schema = Arrow::Schema.new([Arrow::Field.new("a", Arrow::DataType.int64, nullable: false)])
+      col = Arrow::Int64Array.from_values([1_i64], pool: pool)
+      batch = Arrow::RecordBatch.new(schema, [col] of Arrow::ColumnArray)
+      expect_raises(Arrow::IndexOutOfBoundsError) { batch[-1] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { batch.project_with_schema([-1], schema) }
+      batch.release
+    end
+  end
 end

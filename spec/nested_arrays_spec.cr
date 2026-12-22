@@ -214,5 +214,119 @@ describe "Nested & Encoded Arrow Arrays" do
         end
       end
     end
+
+    it "validates ListArray/MapArray/StructArray bounds, sliced offsets_ptr, and builder reuse" do
+      with_checked_pool do |pool|
+        list = ListArray.from_int64_lists([[1_i64, 2_i64], nil, [3_i64, 4_i64, 5_i64]], pool: pool)
+        expect_raises(IndexOutOfBoundsError) { list.list_length(-1) }
+        expect_raises(IndexOutOfBoundsError) { list.list_length(3) }
+
+        sliced = list.slice(1, 2)
+        # offsets_ptr points to logical offset 0 of the sliced ListArray
+        sliced.offsets_ptr[0].should eq(2)
+        sliced.offsets_ptr[1].should eq(2)
+        sliced.offsets_ptr[2].should eq(5)
+        sliced.list_length(0).should eq(0)
+        sliced.list_length(1).should eq(3)
+        expect_raises(IndexOutOfBoundsError) { sliced.list_length(2) }
+        sliced.release
+        list.release
+
+        # ListArrayBuilder reuse after finish
+        lb = ListArrayBuilder.new(2, pool: pool)
+        lb.append_list(2)
+        v1 = Int64Array.from_values([10_i64, 20_i64], pool: pool)
+        l1 = lb.finish(v1)
+        l1.list_length(0).should eq(2)
+        l1.release
+
+        lb.append_list(1)
+        v2 = Int64Array.from_values([99_i64], pool: pool)
+        l2 = lb.finish(v2)
+        l2.list_length(0).should eq(1)
+        l2.value_range(0).should eq({0, 1})
+        l2.release
+
+        # MapArray bounds, sliced offsets_ptr, and MapArrayBuilder reuse
+        mb = MapArrayBuilder.new(2, pool: pool)
+        mb.append_map(2)
+        mb.append_null
+        mb.append_map(1)
+        mk = Utf8ViewArray.from_values(["a", "b", "c"], pool: pool)
+        mv = Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool)
+        ma = mb.finish(mk, mv)
+        expect_raises(IndexOutOfBoundsError) { ma.map_length(-1) }
+        expect_raises(IndexOutOfBoundsError) { ma.map_length(3) }
+
+        ms = ma.slice(1, 2)
+        ms.offsets_ptr[0].should eq(2)
+        ms.offsets_ptr[1].should eq(2)
+        ms.offsets_ptr[2].should eq(3)
+        ms.map_length(1).should eq(1)
+        ms.release
+        ma.release
+
+        mb.append_map(1)
+        mk2 = Utf8ViewArray.from_values(["x"], pool: pool)
+        mv2 = Int64Array.from_values([7_i64], pool: pool)
+        ma2 = mb.finish(mk2, mv2)
+        ma2.map_length(0).should eq(1)
+        ma2.release
+
+        # StructArray negative child index guard
+        sa = StructArray.new(["x"], [Int64Array.from_values([1_i64], pool: pool).as(ColumnArray)])
+        expect_raises(IndexOutOfBoundsError) { sa.child(-1) }
+        expect_raises(IndexOutOfBoundsError) { sa.child(1) }
+        sa.release
+      end
+    end
+
+    it "validates DictionaryArray key bounds, value-level nulls, key validity combination, and Arrow spec encode" do
+      with_checked_pool do |pool|
+        # Arrow spec: DictionaryArray.encode puts validity on keys
+        src = Utf8ViewArray.from_nullable(["a", nil, "b", "a"], pool: pool)
+        enc = DictionaryArray.encode(src, pool: pool)
+        enc.keys.validity.should_not be_nil
+        enc.keys.null?(1).should be_true
+        enc.null?(1).should be_true
+        enc.release
+        src.release
+
+        # Value-level nulls in dictionary values
+        keys = Int32Array.from_nullable([0_i32, 1_i32, nil, 2_i32], pool: pool)
+        vals = Utf8ViewArray.from_nullable(["foo", nil, "bar"], pool: pool)
+        dict = DictionaryArray.new(keys, vals)
+        dict.value_string_at?(0).should eq("foo")
+        dict.value_string_at?(1).should be_nil
+        dict.value_string_at?(2).should be_nil
+        dict.value_string_at?(3).should eq("bar")
+        expect_raises(ArgumentError) { dict.value_string_at(1) }
+
+        decoded = dict.decode_utf8(pool: pool)
+        decoded.to_a.should eq(["foo", nil, nil, "bar"])
+        decoded.release
+        dict.release
+
+        # Combining explicit validity with keys.validity
+        keys2 = Int32Array.from_nullable([0_i32, nil, 0_i32], pool: pool)
+        vals2 = Utf8ViewArray.from_values(["ok"], pool: pool)
+        extra_valid = ValidityBitmap.from_bools([false, true, true], pool: pool)
+        dict2 = DictionaryArray.new(keys2, vals2, extra_valid)
+        dict2.null?(0).should be_true
+        dict2.null?(1).should be_true
+        dict2.valid?(2).should be_true
+        dict2.release
+
+        # Out-of-bounds dictionary key rejected
+        bad_keys = Int32Array.from_values([0_i32, 99_i32], pool: pool)
+        vals3 = Utf8ViewArray.from_values(["only"], pool: pool)
+        bad_dict = DictionaryArray.new(bad_keys, vals3)
+        expect_raises(IndexOutOfBoundsError) { bad_dict.value_string_at(1) }
+        expect_raises(IndexOutOfBoundsError) { bad_dict.value_string_at?(1) }
+        expect_raises(IndexOutOfBoundsError) { bad_dict.decode_utf8(pool: pool) }
+        expect_raises(IndexOutOfBoundsError) { bad_dict.compression_ratio }
+        bad_dict.release
+      end
+    end
   end
 end
