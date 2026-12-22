@@ -1,0 +1,53 @@
+require "./array"
+
+module Arrow
+  # O(1)-memory broadcast array wrapping a single-element `ColumnArray`.
+  # Used for literals (e.g., `col("price") * 2.0`) so constant values are never
+  # expanded into full N-row buffers unless materialized.
+  class ConstantArray < ColumnArray
+    getter value : ColumnArray
+    getter length : Int32
+
+    def initialize(@value : ColumnArray, @length : Int32)
+      raise ArgumentError.new("ConstantArray requires a length-1 value array, got #{@value.length}") unless @value.length == 1
+      raise ArgumentError.new("Negative ConstantArray length: #{@length}") if @length < 0
+    end
+
+    def data_type : DataType
+      @value.data_type
+    end
+
+    def validity : ValidityBitmap?
+      nil
+    end
+
+    def null_count : Int32
+      @value.null?(0) ? @length : 0
+    end
+
+    @[AlwaysInline]
+    def valid?(index : Int32) : Bool
+      @value.valid?(0)
+    end
+
+    @[AlwaysInline]
+    def null?(index : Int32) : Bool
+      @value.null?(0)
+    end
+
+    def slice(offset : Int32, len : Int32) : ConstantArray
+      if offset < 0 || len < 0 || offset + len > @length
+        raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset + len}) out of bounds for length #{@length}")
+      end
+      ConstantArray.new(@value.retain, len)
+    end
+
+    def retain : ConstantArray
+      ConstantArray.new(@value.retain, @length)
+    end
+
+    def release : Nil
+      @value.release
+    end
+  end
+end

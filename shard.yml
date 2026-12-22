@@ -1,0 +1,20 @@
+name: arrow-array
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Off-GC Apache Arrow columnar arrays, builders, SelectionVector, RecordBatch,
+  nested arrays (List, Struct, Map, Dictionary), and BatchStream for Crystal.
+
+dependencies:
+  arrow-buffer:
+    github: arrow-cr/arrow-buffer
+    branch: main
+  arrow-schema:
+    github: arrow-cr/arrow-schema
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT

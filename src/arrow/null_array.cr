@@ -1,0 +1,61 @@
+require "./array"
+
+module Arrow
+  # Arrow-compatible `Null` column (`DataType.null`) with zero off-GC buffer allocations.
+  class NullColumnArray < ColumnArray
+    getter length : Int32
+
+    def initialize(@length : Int32)
+      raise ArgumentError.new("Negative NullColumnArray length: #{@length}") if @length < 0
+    end
+
+    def data_type : DataType
+      DataType.null
+    end
+
+    def validity : ValidityBitmap?
+      nil
+    end
+
+    def null_count : Int32
+      @length
+    end
+
+    @[AlwaysInline]
+    def valid?(index : Int32) : Bool
+      false
+    end
+
+    @[AlwaysInline]
+    def null?(index : Int32) : Bool
+      true
+    end
+
+    def [](index : Int32) : Nil
+      if index < 0 || index >= @length
+        raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
+      end
+      nil
+    end
+
+    def to_a : Array(Nil)
+      Array(Nil).new(@length, nil)
+    end
+
+    def slice(offset : Int32, len : Int32) : NullColumnArray
+      if offset < 0 || len < 0 || offset + len > @length
+        raise IndexOutOfBoundsError.new(
+          "NullColumnArray slice [#{offset}, #{offset + len}) out of bounds for length #{@length}"
+        )
+      end
+      NullColumnArray.new(len)
+    end
+
+    def retain : NullColumnArray
+      NullColumnArray.new(@length)
+    end
+
+    def release : Nil
+    end
+  end
+end
