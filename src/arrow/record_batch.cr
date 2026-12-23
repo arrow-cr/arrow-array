@@ -107,7 +107,39 @@ module Arrow
 
     # Zero-copy column projection. Retains only the requested columns (and ops).
     def project(indices : Array(Int32)) : RecordBatch
-      project_with_schema(indices, @schema.project(indices))
+      target_schema = @schema.project(indices)
+      m = indices.size
+      n = @columns.size
+      src = @columns.to_unsafe
+      idx_ptr = indices.to_unsafe
+      new_cols = Array(ColumnArray).new(m)
+      new_sel : SelectionVector? = nil
+      new_ops : Int8Array? = nil
+      begin
+        k = 0
+        while k < m
+          i = idx_ptr[k]
+          if i < 0 || i >= n
+            raise IndexOutOfBoundsError.new("Projection index #{i} out of bounds for RecordBatch width #{n}")
+          end
+          new_cols << src[i].retain
+          k &+= 1
+        end
+        new_sel = @selection.try(&.retain)
+        new_ops = @ops.try(&.retain)
+        RecordBatch.new(
+          unchecked_schema: target_schema,
+          columns: new_cols,
+          physical_row_count: @physical_row_count,
+          selection: new_sel,
+          ops: new_ops
+        )
+      rescue ex
+        new_ops.try(&.release)
+        new_sel.try(&.release)
+        new_cols.each(&.release)
+        raise ex
+      end
     end
 
     # Zero-copy column projection reusing a caller-provided precomputed `Schema`.
@@ -172,12 +204,18 @@ module Arrow
         )
       end
 
-      new_cols = Array(ColumnArray).new(@columns.size)
+      n = @columns.size
+      src = @columns.to_unsafe
+      new_cols = Array(ColumnArray).new(n)
       new_sel : SelectionVector? = nil
       new_ops : Int8Array? = nil
       begin
         if sel = @selection
-          @columns.each { |c| new_cols << c.retain }
+          i = 0
+          while i < n
+            new_cols << src[i].retain
+            i &+= 1
+          end
           new_sel = sel.slice(offset, len)
           new_ops = @ops.try(&.retain)
           RecordBatch.new(
@@ -188,7 +226,11 @@ module Arrow
             ops: new_ops
           )
         else
-          @columns.each { |c| new_cols << c.slice(offset, len) }
+          i = 0
+          while i < n
+            new_cols << src[i].slice(offset, len)
+            i &+= 1
+          end
           new_ops = @ops.try(&.slice(offset, len))
           RecordBatch.new(
             unchecked_schema: @schema,

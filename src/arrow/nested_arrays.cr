@@ -266,35 +266,47 @@ module Arrow
     getter current_offset : Int32 = 0
     getter pool : MemoryPool
 
-    @offsets : TypedBufferBuilder(Int32)
-    @validity : ValidityBitmapBuilder
+    @off_alloc : RawAllocation? = nil
+    @off_ptr : Pointer(Int32) = Pointer(Int32).null
+    @off_cap : Int32 = 0
+    @validity : ValidityBitmapBuilder? = nil
 
     def initialize(initial_capacity : Int32 = 64, @pool : MemoryPool = MemoryPool.default)
       raise ArgumentError.new("Negative ListArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
       cap = initial_capacity < Int32::MAX ? initial_capacity + 1 : Int32::MAX
-      @offsets = TypedBufferBuilder(Int32).new(cap, pool: @pool)
-      @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
-      @offsets.append(0_i32)
+      alloc = @pool.allocate_allocation(cap.to_i64 * sizeof(Int32).to_i64, zero: false)
+      @off_alloc = alloc
+      @off_ptr = alloc.pointer.as(Pointer(Int32))
+      @off_cap = Math.min(alloc.capacity // sizeof(Int32).to_i64, Int32::MAX.to_i64).to_i32
+      @off_ptr[0] = 0_i32
     end
 
     @[AlwaysInline]
     def append_list(element_count : Int32) : Nil
       raise ArgumentError.new("Negative list element_count: #{element_count}") if element_count < 0
-      @offsets.append(0_i32) if @offsets.empty?
+      len = @length
+      needed = len.to_i64 + 2_i64
+      grow_offsets(needed) if needed > @off_cap.to_i64
       next_offset = @current_offset.to_i64 + element_count.to_i64
       raise OverflowError.new("ListArray offset #{next_offset} exceeds Int32::MAX") if next_offset > Int32::MAX
-      @current_offset = next_offset.to_i32
-      @offsets.append(@current_offset)
-      @validity.append(true)
-      @length += 1
+      off = next_offset.to_i32
+      @current_offset = off
+      @off_ptr[len &+ 1] = off
+      if v = @validity
+        v.append(true)
+      end
+      @length = len &+ 1
     end
 
     @[AlwaysInline]
     def append_null : Nil
-      @offsets.append(0_i32) if @offsets.empty?
-      @offsets.append(@current_offset)
-      @validity.append(false)
-      @length += 1
+      len = @length
+      needed = len.to_i64 + 2_i64
+      grow_offsets(needed) if needed > @off_cap.to_i64
+      @off_ptr[len &+ 1] = @current_offset
+      v = @validity || init_validity(len)
+      v.append(false)
+      @length = len &+ 1
     end
 
     # Transfers ownership of `values` into the newly constructed `ListArray`.
@@ -305,14 +317,26 @@ module Arrow
           "ListArray values length #{values.length} is smaller than final offset #{@current_offset}"
         )
       end
-      @offsets.append(0_i32) if @offsets.empty?
       len = @length
+      alloc = @off_alloc
+      v = @validity
+      @off_alloc = nil
+      @off_ptr = Pointer(Int32).null
+      @off_cap = 0
+      @validity = nil
       @length = 0
       @current_offset = 0
-      offsets_buf = @offsets.finish
+
+      offsets_bytes = (len.to_i64 + 1_i64) * sizeof(Int32).to_i64
+      offsets_buf = if alloc
+                      AlignedBuffer.new(unchecked_allocation: alloc, byte_offset: 0_i64, byte_length: offsets_bytes)
+                    else
+                      buf = AlignedBuffer.allocate(sizeof(Int32).to_i64, pool: @pool, zero: true)
+                      buf
+                    end
       valid : ValidityBitmap? = nil
       begin
-        valid = @validity.finish
+        valid = v ? v.finish : nil
         ListArray.new(offsets_buf, values, len, valid, 0, data_type)
       rescue ex
         valid.try(&.release)
@@ -322,10 +346,50 @@ module Arrow
     end
 
     def release : Nil
-      @offsets.release
-      @validity.release
+      if alloc = @off_alloc
+        @off_alloc = nil
+        @off_ptr = Pointer(Int32).null
+        @off_cap = 0
+        alloc.release
+      end
+      if v = @validity
+        @validity = nil
+        v.release
+      end
       @length = 0
       @current_offset = 0
+    end
+
+    @[NoInline]
+    private def init_validity(prior_valid : Int32) : ValidityBitmapBuilder
+      cap = Math.max(@off_cap, prior_valid + 1)
+      v = ValidityBitmapBuilder.new(cap, pool: @pool)
+      v.append_valid_run(prior_valid) if prior_valid > 0
+      @validity = v
+      v
+    end
+
+    @[NoInline]
+    private def grow_offsets(needed : Int64) : Nil
+      if needed > Int32::MAX
+        raise OverflowError.new("ListArrayBuilder offsets length #{needed} exceeds Int32::MAX")
+      end
+      elem_size = sizeof(Int32).to_i64
+      doubled = @off_cap == 0 ? 64_i64 : @off_cap.to_i64 * 2_i64
+      new_cap = Math.max(doubled, needed)
+      new_cap = Int32::MAX.to_i64 if new_cap > Int32::MAX.to_i64
+      alloc = @pool.allocate_allocation(new_cap * elem_size, zero: false)
+      raw = alloc.pointer
+      if old = @off_alloc
+        copy_count = @length.to_i64 + 1_i64
+        AlignedLibC.memcpy(raw.as(Void*), old.pointer.as(Void*), (copy_count * elem_size).to_u64)
+        old.release
+      else
+        raw.as(Pointer(Int32))[0] = 0_i32
+      end
+      @off_alloc = alloc
+      @off_ptr = raw.as(Pointer(Int32))
+      @off_cap = Math.min(alloc.capacity // elem_size, Int32::MAX.to_i64).to_i32
     end
   end
 

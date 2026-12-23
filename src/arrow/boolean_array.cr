@@ -181,36 +181,40 @@ module Arrow
     getter length : Int32 = 0
     getter pool : MemoryPool
 
-    @values_buf : AlignedBuffer?
+    @values_buf : AlignedBuffer? = nil
+    @values_ptr : Pointer(UInt8) = Pointer(UInt8).null
     @capacity_bits : Int64 = 0_i64
-    @validity : ValidityBitmapBuilder
+    @validity : ValidityBitmapBuilder? = nil
 
     def initialize(initial_capacity : Int32 = 64, @pool : MemoryPool = MemoryPool.default)
       raise ArgumentError.new("Negative BooleanArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
-      @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
       if initial_capacity > 0
         words = (initial_capacity.to_i64 + 63_i64) >> 6
-        @values_buf = AlignedBuffer.allocate(words * 8_i64, pool: @pool, zero: true)
+        buf = AlignedBuffer.allocate(words * 8_i64, pool: @pool, zero: true)
+        @values_buf = buf
+        @values_ptr = buf.data_ptr
         @capacity_bits = words * 64_i64
       end
     end
 
     @[AlwaysInline]
     def append(value : Bool) : Nil
-      ensure_capacity(@length.to_i64 + 1_i64)
-      if value
-        buf = @values_buf.not_nil!
-        buf.data_ptr[@length >> 3] |= (1_u8 << (@length & 7))
+      len = @length
+      grow_values(len.to_i64 + 1_i64) if len.to_i64 >= @capacity_bits
+      @values_ptr[len >> 3] |= ((value ? 1_u8 : 0_u8) << (len & 7))
+      if v = @validity
+        v.append(true)
       end
-      @validity.append(true)
-      @length += 1
+      @length = len &+ 1
     end
 
     @[AlwaysInline]
     def append_null : Nil
-      ensure_capacity(@length.to_i64 + 1_i64)
-      @validity.append(false)
-      @length += 1
+      len = @length
+      grow_values(len.to_i64 + 1_i64) if len.to_i64 >= @capacity_bits
+      v = @validity || init_validity(len)
+      v.append(false)
+      @length = len &+ 1
     end
 
     @[AlwaysInline]
@@ -225,7 +229,10 @@ module Arrow
     def finish : BooleanArray
       len = @length
       buf = @values_buf
+      v = @validity
       @values_buf = nil
+      @values_ptr = Pointer(UInt8).null
+      @validity = nil
       @length = 0
       @capacity_bits = 0_i64
 
@@ -237,7 +244,7 @@ module Arrow
                 end
       valid : ValidityBitmap? = nil
       begin
-        valid = @validity.finish
+        valid = v ? v.finish : nil
         BooleanArray.new(ValidityBitmap.new(val_buf, 0, len), valid, len)
       rescue ex
         valid.try(&.release)
@@ -251,25 +258,39 @@ module Arrow
         @values_buf = nil
         buf.release
       end
-      @validity.release
+      @values_ptr = Pointer(UInt8).null
+      if v = @validity
+        @validity = nil
+        v.release
+      end
       @length = 0
       @capacity_bits = 0_i64
     end
 
-    private def ensure_capacity(needed_bits : Int64) : Nil
-      return if needed_bits <= @capacity_bits
+    @[NoInline]
+    private def init_validity(prior_valid : Int32) : ValidityBitmapBuilder
+      cap = Math.max(@capacity_bits.to_i32, prior_valid + 1)
+      v = ValidityBitmapBuilder.new(cap, pool: @pool)
+      v.append_valid_run(prior_valid) if prior_valid > 0
+      @validity = v
+      v
+    end
 
+    @[NoInline]
+    private def grow_values(needed_bits : Int64) : Nil
       new_bits = Math.max(Math.max(@capacity_bits * 2_i64, needed_bits), 64_i64)
       new_words = (new_bits + 63_i64) >> 6
       new_buf = AlignedBuffer.allocate(new_words * 8_i64, pool: @pool, zero: true)
+      new_ptr = new_buf.data_ptr
       if old = @values_buf
         old_bytes = (@length.to_i64 + 7_i64) >> 3
         if old_bytes > 0
-          AlignedLibC.memcpy(new_buf.data_ptr.as(Void*), old.data_ptr.as(Void*), old_bytes.to_u64)
+          AlignedLibC.memcpy(new_ptr.as(Void*), old.data_ptr.as(Void*), old_bytes.to_u64)
         end
         old.release
       end
       @values_buf = new_buf
+      @values_ptr = new_ptr
       @capacity_bits = new_words * 64_i64
     end
   end

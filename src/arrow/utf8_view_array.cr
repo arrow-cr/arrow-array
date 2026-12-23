@@ -52,16 +52,30 @@ module Arrow
       @word_b
     end
 
-    # Builds an inline StringView for a byte slice of length in `0..12`.
+    # Builds an inline StringView for a byte slice of length in `0..12`
+    # without calling external libc `memcpy`.
     @[AlwaysInline]
     def self.make_inline(ptr : Pointer(UInt8), len : Int32) : StringView
       if len < 0 || len > INLINE_MAX_LEN
         raise ArgumentError.new("Inline StringView length must be in 0..#{INLINE_MAX_LEN}, got #{len}")
       end
+      make_inline_unchecked(ptr, len)
+    end
+
+    @[AlwaysInline]
+    protected def self.make_inline_unchecked(ptr : Pointer(UInt8), len : Int32) : StringView
       view = StringView.new(len, 0_u32, 0, 0)
-      if len > 0
-        dst = pointerof(view).as(Pointer(UInt8)) + 4
-        Intrinsics.memcpy(dst.as(Void*), ptr.as(Void*), len.to_u64, false)
+      dst = pointerof(view).as(Pointer(UInt8)) + 4
+      if len >= 8
+        Intrinsics.memcpy(dst.as(Void*), ptr.as(Void*), 8_u64, false)
+        Intrinsics.memcpy((dst + len - 4).as(Void*), (ptr + len - 4).as(Void*), 4_u64, false)
+      elsif len >= 4
+        Intrinsics.memcpy(dst.as(Void*), ptr.as(Void*), 4_u64, false)
+        Intrinsics.memcpy((dst + len - 4).as(Void*), (ptr + len - 4).as(Void*), 4_u64, false)
+      elsif len > 0
+        dst[0] = ptr[0]
+        dst[1] = ptr[1] if len >= 2
+        dst[2] = ptr[2] if len == 3
       end
       view
     end
@@ -72,6 +86,11 @@ module Arrow
       if len < 4
         raise ArgumentError.new("Outline StringView length must be >= 4, got #{len}")
       end
+      make_outline_unchecked(ptr, len, buffer_index, offset)
+    end
+
+    @[AlwaysInline]
+    protected def self.make_outline_unchecked(ptr : Pointer(UInt8), len : Int32, buffer_index : Int32, offset : Int32) : StringView
       prefix = 0_u32
       Intrinsics.memcpy(pointerof(prefix).as(Void*), ptr.as(Void*), 4_u64, false)
       StringView.new(len, prefix, buffer_index, offset)
@@ -309,10 +328,15 @@ module Arrow
     getter length : Int32 = 0
     getter pool : MemoryPool
 
-    @views : TypedBufferBuilder(StringView)
-    @validity : ValidityBitmapBuilder
+    @views_alloc : RawAllocation? = nil
+    @views_ptr : Pointer(StringView) = Pointer(StringView).null
+    @views_cap : Int32 = 0
+    @validity : ValidityBitmapBuilder? = nil
     @completed_blocks : Array(AlignedBuffer)
-    @current_block : BufferBuilder?
+    @block_alloc : RawAllocation? = nil
+    @block_ptr : Pointer(UInt8) = Pointer(UInt8).null
+    @block_len : Int32 = 0
+    @block_cap : Int32 = 0
     @block_size : Int32
 
     def initialize(
@@ -320,10 +344,15 @@ module Arrow
       @pool : MemoryPool = MemoryPool.default,
       @block_size : Int32 = DEFAULT_BLOCK_SIZE,
     )
-      @views = TypedBufferBuilder(StringView).new(initial_capacity, pool: @pool)
-      @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
+      raise ArgumentError.new("Negative Utf8ViewArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
+      if initial_capacity > 0
+        elem_size = sizeof(StringView).to_i64
+        alloc = @pool.allocate_allocation(initial_capacity.to_i64 * elem_size, zero: false)
+        @views_alloc = alloc
+        @views_ptr = alloc.pointer.as(Pointer(StringView))
+        @views_cap = Math.min(alloc.capacity // elem_size, Int32::MAX.to_i64).to_i32
+      end
       @completed_blocks = [] of AlignedBuffer
-      @current_block = nil
     end
 
     @[AlwaysInline]
@@ -331,21 +360,28 @@ module Arrow
       append_bytes(value.to_slice)
     end
 
+    @[AlwaysInline]
     def append_bytes(bytes : Bytes) : Nil
-      len = bytes.size
-      if len <= StringView::INLINE_MAX_LEN
-        view = StringView.make_inline(bytes.to_unsafe, len)
-        @views.append(view)
+      idx = @length
+      grow_views(idx.to_i64 + 1_i64) if idx == @views_cap
+      slen = bytes.size
+      src = bytes.to_unsafe
+      if slen <= StringView::INLINE_MAX_LEN
+        @views_ptr[idx] = StringView.make_inline_unchecked(src, slen)
       else
-        block = ensure_block(len)
-        offset = block.byte_length.to_i32
+        if @block_len.to_i64 + slen.to_i64 > @block_cap.to_i64
+          rotate_block(slen)
+        end
+        offset = @block_len
         buf_idx = @completed_blocks.size
-        block.append(bytes)
-        view = StringView.make_outline(bytes.to_unsafe, len, buf_idx, offset)
-        @views.append(view)
+        Intrinsics.memcpy((@block_ptr + offset).as(Void*), src.as(Void*), slen.to_u64, false)
+        @block_len = offset &+ slen
+        @views_ptr[idx] = StringView.make_outline_unchecked(src, slen, buf_idx, offset)
       end
-      @validity.append(true)
-      @length += 1
+      if v = @validity
+        v.append(true)
+      end
+      @length = idx &+ 1
     end
 
     # Appends a string of exact byte length `len` by yielding a writable destination
@@ -353,30 +389,37 @@ module Arrow
     @[AlwaysInline]
     def append_with_bytes(len : Int32, &block : Pointer(UInt8) ->) : Nil
       raise ArgumentError.new("Negative string length: #{len}") if len < 0
+      idx = @length
+      grow_views(idx.to_i64 + 1_i64) if idx == @views_cap
       if len <= StringView::INLINE_MAX_LEN
         view = StringView.new(len, 0_u32, 0, 0)
         yield (pointerof(view).as(Pointer(UInt8)) + 4) if len > 0
-        @views.append(view)
+        @views_ptr[idx] = view
       else
-        block_buf = ensure_block(len)
-        offset = block_buf.byte_length.to_i32
+        if @block_len.to_i64 + len.to_i64 > @block_cap.to_i64
+          rotate_block(len)
+        end
+        offset = @block_len
         buf_idx = @completed_blocks.size
-        block_buf.ensure_capacity(len)
-        dst = block_buf.data_ptr + offset
+        dst = @block_ptr + offset
         yield dst
-        block_buf.advance(len)
-        view = StringView.make_outline(dst, len, buf_idx, offset)
-        @views.append(view)
+        @block_len = offset &+ len
+        @views_ptr[idx] = StringView.make_outline_unchecked(dst, len, buf_idx, offset)
       end
-      @validity.append(true)
-      @length += 1
+      if v = @validity
+        v.append(true)
+      end
+      @length = idx &+ 1
     end
 
     @[AlwaysInline]
     def append_null : Nil
-      @views.append(StringView.new)
-      @validity.append(false)
-      @length += 1
+      idx = @length
+      grow_views(idx.to_i64 + 1_i64) if idx == @views_cap
+      @views_ptr[idx] = StringView.new
+      v = @validity || init_validity(idx)
+      v.append(false)
+      @length = idx &+ 1
     end
 
     @[AlwaysInline]
@@ -389,34 +432,53 @@ module Arrow
     end
 
     def finish : Utf8ViewArray
-      if cur = @current_block
-        blen = cur.byte_length.to_i32
-        buf = cur.finish
-        @current_block = nil
+      if cur_alloc = @block_alloc
+        blen = @block_len
+        @block_alloc = nil
+        @block_ptr = Pointer(UInt8).null
+        @block_len = 0
+        @block_cap = 0
         if blen == 0
-          buf.release
-        elsif buf.allocation.capacity - blen >= 4096
+          cur_alloc.release
+        elsif cur_alloc.capacity - blen >= 4096
           tight = begin
             AlignedBuffer.allocate(blen, pool: @pool, zero: false)
           rescue ex
-            buf.release
+            cur_alloc.release
             raise ex
           end
-          tight.data_ptr.copy_from(buf.data_ptr, blen)
-          buf.release
+          tight.data_ptr.copy_from(cur_alloc.pointer, blen)
+          cur_alloc.release
           @completed_blocks << tight
         else
-          @completed_blocks << buf
+          @completed_blocks << AlignedBuffer.new(unchecked_allocation: cur_alloc, byte_offset: 0_i64, byte_length: blen.to_i64)
         end
       end
       len = @length
       blocks = @completed_blocks
       @completed_blocks = [] of AlignedBuffer
+      alloc = @views_alloc
+      v = @validity
+      @views_alloc = nil
+      @views_ptr = Pointer(StringView).null
+      @views_cap = 0
+      @validity = nil
       @length = 0
-      views_buf = @views.finish
+
+      vbytes = len.to_i64 * sizeof(StringView).to_i64
+      views_buf = if alloc
+                    if vbytes == 0
+                      alloc.release
+                      AlignedBuffer.allocate(0_i64, pool: @pool)
+                    else
+                      AlignedBuffer.new(unchecked_allocation: alloc, byte_offset: 0_i64, byte_length: vbytes)
+                    end
+                  else
+                    AlignedBuffer.allocate(0_i64, pool: @pool)
+                  end
       valid : ValidityBitmap? = nil
       begin
-        valid = @validity.finish
+        valid = v ? v.finish : nil
         Utf8ViewArray.new(views_buf, blocks, len, valid)
       rescue ex
         valid.try(&.release)
@@ -427,27 +489,78 @@ module Arrow
     end
 
     def release : Nil
-      @views.release
-      @validity.release
-      @current_block.try(&.release)
-      @current_block = nil
+      if alloc = @views_alloc
+        @views_alloc = nil
+        @views_ptr = Pointer(StringView).null
+        @views_cap = 0
+        alloc.release
+      end
+      if v = @validity
+        @validity = nil
+        v.release
+      end
+      if balloc = @block_alloc
+        @block_alloc = nil
+        @block_ptr = Pointer(UInt8).null
+        @block_len = 0
+        @block_cap = 0
+        balloc.release
+      end
       @completed_blocks.each(&.release)
       @completed_blocks.clear
       @length = 0
     end
 
-    private def ensure_block(needed : Int32) : BufferBuilder
-      if cur = @current_block
-        if cur.byte_length + needed <= @block_size || cur.byte_length == 0
-          return cur
+    @[NoInline]
+    private def init_validity(prior_valid : Int32) : ValidityBitmapBuilder
+      cap = Math.max(@views_cap, prior_valid + 1)
+      v = ValidityBitmapBuilder.new(cap, pool: @pool)
+      v.append_valid_run(prior_valid) if prior_valid > 0
+      @validity = v
+      v
+    end
+
+    @[NoInline]
+    private def grow_views(needed : Int64) : Nil
+      if needed > Int32::MAX
+        raise OverflowError.new("Utf8ViewArrayBuilder length #{needed} exceeds Int32::MAX")
+      end
+      elem_size = sizeof(StringView).to_i64
+      doubled = @views_cap == 0 ? 64_i64 : @views_cap.to_i64 * 2_i64
+      new_cap_elems = Math.max(doubled, needed)
+      new_cap_elems = Int32::MAX.to_i64 if new_cap_elems > Int32::MAX.to_i64
+      alloc = @pool.allocate_allocation(new_cap_elems * elem_size, zero: false)
+      raw = alloc.pointer
+      if old = @views_alloc
+        if @length > 0
+          AlignedLibC.memcpy(raw.as(Void*), old.pointer.as(Void*), (@length.to_i64 * elem_size).to_u64)
         end
-        @completed_blocks << cur.finish
-        @current_block = nil
+        old.release
+      end
+      @views_alloc = alloc
+      @views_ptr = raw.as(Pointer(StringView))
+      @views_cap = Math.min(alloc.capacity // elem_size, Int32::MAX.to_i64).to_i32
+    end
+
+    @[NoInline]
+    private def rotate_block(needed : Int32) : Nil
+      if cur = @block_alloc
+        if @block_len > 0
+          @completed_blocks << AlignedBuffer.new(unchecked_allocation: cur, byte_offset: 0_i64, byte_length: @block_len.to_i64)
+        else
+          cur.release
+        end
+        @block_alloc = nil
+        @block_ptr = Pointer(UInt8).null
+        @block_len = 0
+        @block_cap = 0
       end
       cap = Math.max(@block_size, needed)
-      new_block = BufferBuilder.new(cap, pool: @pool)
-      @current_block = new_block
-      new_block
+      alloc = @pool.allocate_allocation(cap.to_i64, zero: false)
+      @block_alloc = alloc
+      @block_ptr = alloc.pointer
+      @block_len = 0
+      @block_cap = Math.min(alloc.capacity, Int32::MAX.to_i64).to_i32
     end
   end
 end

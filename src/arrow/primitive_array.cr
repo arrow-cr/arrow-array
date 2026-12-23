@@ -109,6 +109,15 @@ module Arrow
       end
     end
 
+    protected def initialize(
+      *,
+      unchecked_values @values : AlignedBuffer,
+      @length : Int32,
+      @validity : ValidityBitmap?,
+      @data_type : DataType,
+    )
+    end
+
     @[AlwaysInline]
     def values_ptr : Pointer(T)
       @values.as_ptr(T)
@@ -130,6 +139,24 @@ module Arrow
       null?(i) ? nil : values_ptr[i]
     end
 
+    def each(& : T? ->) : Nil
+      ptr = values_ptr
+      len = @length
+      if v = @validity
+        i = 0
+        while i < len
+          yield v.valid?(i) ? ptr[i] : nil
+          i &+= 1
+        end
+      else
+        i = 0
+        while i < len
+          yield ptr[i]
+          i &+= 1
+        end
+      end
+    end
+
     def to_a : Array(T?)
       ptr = values_ptr
       if v = @validity
@@ -145,27 +172,35 @@ module Arrow
       end
       elem_size = sizeof(T).to_i64
       sliced_vals = @values.slice(offset.to_i64 * elem_size, len.to_i64 * elem_size)
-      sliced_valid : ValidityBitmap? = nil
-      begin
-        sliced_valid = @validity.try(&.slice(offset, len))
-        PrimitiveArray(T).new(sliced_vals, len, sliced_valid, @data_type)
-      rescue ex
-        sliced_valid.try(&.release)
-        sliced_vals.release
-        raise ex
+      if v = @validity
+        sliced_valid : ValidityBitmap? = nil
+        begin
+          sliced_valid = v.slice(offset, len)
+          PrimitiveArray(T).new(unchecked_values: sliced_vals, length: len, validity: sliced_valid, data_type: @data_type)
+        rescue ex
+          sliced_valid.try(&.release)
+          sliced_vals.release
+          raise ex
+        end
+      else
+        PrimitiveArray(T).new(unchecked_values: sliced_vals, length: len, validity: nil, data_type: @data_type)
       end
     end
 
     def retain : PrimitiveArray(T)
       ret_vals = @values.retain
-      ret_valid : ValidityBitmap? = nil
-      begin
-        ret_valid = @validity.try(&.retain)
-        PrimitiveArray(T).new(ret_vals, @length, ret_valid, @data_type)
-      rescue ex
-        ret_valid.try(&.release)
-        ret_vals.release
-        raise ex
+      if v = @validity
+        ret_valid : ValidityBitmap? = nil
+        begin
+          ret_valid = v.retain
+          PrimitiveArray(T).new(unchecked_values: ret_vals, length: @length, validity: ret_valid, data_type: @data_type)
+        rescue ex
+          ret_valid.try(&.release)
+          ret_vals.release
+          raise ex
+        end
+      else
+        PrimitiveArray(T).new(unchecked_values: ret_vals, length: @length, validity: nil, data_type: @data_type)
       end
     end
 
@@ -176,35 +211,53 @@ module Arrow
   end
 
   # Growable zero-boxing builder for `PrimitiveArray(T)`.
+  # Flattens value pointer/capacity and lazily allocates `ValidityBitmapBuilder`
+  # only upon the first null, eliminating pointer chasing on hot append loops.
   class PrimitiveArrayBuilder(T)
     getter length : Int32 = 0
     getter pool : MemoryPool
     getter data_type : DataType
 
-    @values : TypedBufferBuilder(T)
-    @validity : ValidityBitmapBuilder
+    @allocation : RawAllocation? = nil
+    @ptr : Pointer(T) = Pointer(T).null
+    @capacity : Int32 = 0
+    @validity : ValidityBitmapBuilder? = nil
 
     def initialize(
       initial_capacity : Int32 = 64,
       @pool : MemoryPool = MemoryPool.default,
       @data_type : DataType = PrimitiveArray(T).default_data_type,
     )
-      @values = TypedBufferBuilder(T).new(initial_capacity, pool: @pool)
-      @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
+      raise ArgumentError.new("Negative PrimitiveArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
+      if initial_capacity > 0
+        elem_size = sizeof(T).to_i64
+        byte_req = initial_capacity.to_i64 * elem_size
+        alloc = @pool.allocate_allocation(byte_req, zero: false)
+        @allocation = alloc
+        @ptr = alloc.pointer.as(Pointer(T))
+        @capacity = Math.min(alloc.capacity // elem_size, Int32::MAX.to_i64).to_i32
+      end
     end
 
     @[AlwaysInline]
     def append(value : T) : Nil
-      @values.append(value)
-      @validity.append(true)
-      @length += 1
+      len = @length
+      grow(len.to_i64 + 1_i64) if len == @capacity
+      @ptr[len] = value
+      if v = @validity
+        v.append(true)
+      end
+      @length = len &+ 1
     end
 
     @[AlwaysInline]
     def append_null : Nil
-      @values.append(T.zero)
-      @validity.append(false)
-      @length += 1
+      len = @length
+      grow(len.to_i64 + 1_i64) if len == @capacity
+      @ptr[len] = T.zero
+      v = @validity || init_validity(len)
+      v.append(false)
+      @length = len &+ 1
     end
 
     @[AlwaysInline]
@@ -218,12 +271,29 @@ module Arrow
 
     def finish : PrimitiveArray(T)
       len = @length
+      alloc = @allocation
+      v = @validity
+      @allocation = nil
+      @ptr = Pointer(T).null
       @length = 0
-      vals = @values.finish
+      @capacity = 0
+      @validity = nil
+
+      blen = len.to_i64 * sizeof(T).to_i64
+      vals = if alloc
+               if blen == 0
+                 alloc.release
+                 AlignedBuffer.allocate(0_i64, pool: @pool)
+               else
+                 AlignedBuffer.new(unchecked_allocation: alloc, byte_offset: 0_i64, byte_length: blen)
+               end
+             else
+               AlignedBuffer.allocate(0_i64, pool: @pool)
+             end
       valid : ValidityBitmap? = nil
       begin
-        valid = @validity.finish
-        PrimitiveArray(T).new(vals, len, valid, @data_type)
+        valid = v ? v.finish : nil
+        PrimitiveArray(T).new(unchecked_values: vals, length: len, validity: valid, data_type: @data_type)
       rescue ex
         valid.try(&.release)
         vals.release
@@ -232,9 +302,54 @@ module Arrow
     end
 
     def release : Nil
-      @values.release
-      @validity.release
+      if alloc = @allocation
+        @allocation = nil
+        @ptr = Pointer(T).null
+        @capacity = 0
+        alloc.release
+      end
+      if v = @validity
+        @validity = nil
+        v.release
+      end
       @length = 0
+    end
+
+    @[NoInline]
+    private def init_validity(prior_valid : Int32) : ValidityBitmapBuilder
+      cap = Math.max(@capacity, prior_valid + 1)
+      v = ValidityBitmapBuilder.new(cap, pool: @pool)
+      v.append_valid_run(prior_valid) if prior_valid > 0
+      @validity = v
+      v
+    end
+
+    @[NoInline]
+    private def grow(needed : Int64) : Nil
+      if needed > Int32::MAX
+        raise OverflowError.new("PrimitiveArrayBuilder length #{needed} exceeds Int32::MAX")
+      end
+      elem_size = sizeof(T).to_i64
+      min_elems = Math.max(64_i64 // elem_size, 1_i64)
+      doubled = @capacity == 0 ? min_elems : @capacity.to_i64 * 2_i64
+      new_cap_elems = Math.max(doubled, needed)
+      new_cap_elems = Int32::MAX.to_i64 if new_cap_elems > Int32::MAX.to_i64
+
+      if new_cap_elems > Int64::MAX // elem_size
+        raise OverflowError.new("PrimitiveArrayBuilder byte capacity overflow for #{new_cap_elems} elements of size #{elem_size}")
+      end
+      byte_req = new_cap_elems * elem_size
+      alloc = @pool.allocate_allocation(byte_req, zero: false)
+      raw = alloc.pointer
+      if old = @allocation
+        if @length > 0
+          AlignedLibC.memcpy(raw.as(Void*), old.pointer.as(Void*), (@length.to_i64 * elem_size).to_u64)
+        end
+        old.release
+      end
+      @allocation = alloc
+      @ptr = raw.as(Pointer(T))
+      @capacity = Math.min(alloc.capacity // elem_size, Int32::MAX.to_i64).to_i32
     end
   end
 
