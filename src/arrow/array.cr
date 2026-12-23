@@ -70,8 +70,13 @@ module Arrow
     # Returns a new handle sharing the underlying buffers (increments refcount).
     abstract def retain : ColumnArray
 
-    # Deterministic release of all underlying off-GC buffers.
+    # Deterministically release of all underlying off-GC buffers.
     abstract def release : Nil
+
+    # Constructs an empty (length 0) `ColumnArray` for any `Arrow::DataType`.
+    def self.empty(dt : DataType, pool : MemoryPool = MemoryPool.default) : ColumnArray
+      Arrow.empty_array(dt, pool)
+    end
   end
 
   # Constructs an empty (length 0) `ColumnArray` for any `Arrow::DataType`.

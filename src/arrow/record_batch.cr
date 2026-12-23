@@ -69,6 +69,18 @@ module Arrow
     )
     end
 
+    # Constructs an empty (0-row) `RecordBatch` conforming to `schema`.
+    def self.empty(schema : Schema, pool : MemoryPool = MemoryPool.default) : RecordBatch
+      cols = Array(ColumnArray).new(schema.size)
+      begin
+        schema.each { |field| cols << ColumnArray.empty(field.data_type, pool) }
+        new(unchecked_schema: schema, columns: cols, physical_row_count: 0)
+      rescue ex
+        cols.each(&.release)
+        raise ex
+      end
+    end
+
     def changelog? : Bool
       !@ops.nil?
     end

@@ -63,7 +63,7 @@ module Arrow
     end
 
     @[AlwaysInline]
-    protected def self.make_inline_unchecked(ptr : Pointer(UInt8), len : Int32) : StringView
+    def self.make_inline_unchecked(ptr : Pointer(UInt8), len : Int32) : StringView
       view = StringView.new(len, 0_u32, 0, 0)
       dst = pointerof(view).as(Pointer(UInt8)) + 4
       if len >= 8
@@ -90,7 +90,7 @@ module Arrow
     end
 
     @[AlwaysInline]
-    protected def self.make_outline_unchecked(ptr : Pointer(UInt8), len : Int32, buffer_index : Int32, offset : Int32) : StringView
+    def self.make_outline_unchecked(ptr : Pointer(UInt8), len : Int32, buffer_index : Int32, offset : Int32) : StringView
       prefix = 0_u32
       Intrinsics.memcpy(pointerof(prefix).as(Void*), ptr.as(Void*), 4_u64, false)
       StringView.new(len, prefix, buffer_index, offset)
