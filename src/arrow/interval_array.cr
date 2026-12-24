@@ -8,16 +8,21 @@ module Arrow
   struct IntervalDayTime
     include Comparable(IntervalDayTime)
 
+    # Signed 32-bit day component.
     getter days : Int32
+    # Signed 32-bit millisecond component.
     getter milliseconds : Int32
 
+    # Creates an `IntervalDayTime` from `days` and `milliseconds`.
     def initialize(@days : Int32 = 0_i32, @milliseconds : Int32 = 0_i32)
     end
 
+    # Alias for `#milliseconds`.
     def ms : Int32
       @milliseconds
     end
 
+    # Returns a zero `IntervalDayTime` (`0d 0ms`).
     def self.zero : IntervalDayTime
       new(0_i32, 0_i32)
     end
@@ -27,6 +32,7 @@ module Arrow
       (@days.to_u32!.to_u64 | (@milliseconds.to_u32!.to_u64 << 32)).to_i64!
     end
 
+    # Unpacks a little-endian `Int64` Arrow `DayTime` payload into an `IntervalDayTime`.
     def self.from_i64(raw : Int64) : IntervalDayTime
       u = raw.to_u64!
       days = (u & 0xFFFF_FFFF_u64).to_u32!.to_i32!
@@ -34,6 +40,7 @@ module Arrow
       new(days, ms)
     end
 
+    # Widens this interval losslessly to an `IntervalMonthDayNano` (`months = 0`).
     def to_month_day_nano : IntervalMonthDayNano
       IntervalMonthDayNano.new(0_i32, @days, @milliseconds.to_i64 * 1_000_000_i64)
     end
@@ -59,21 +66,28 @@ module Arrow
   struct IntervalMonthDayNano
     include Comparable(IntervalMonthDayNano)
 
+    # Signed 32-bit calendar months component.
     getter months : Int32
+    # Signed 32-bit days component.
     getter days : Int32
+    # Signed 64-bit nanoseconds component.
     getter nanoseconds : Int64
 
+    # Creates an `IntervalMonthDayNano` from `months`, `days`, and `nanoseconds`.
     def initialize(@months : Int32 = 0_i32, @days : Int32 = 0_i32, @nanoseconds : Int64 = 0_i64)
     end
 
+    # Alias for `#nanoseconds`.
     def nanos : Int64
       @nanoseconds
     end
 
+    # Returns a zero `IntervalMonthDayNano` (`0m 0d 0ns`).
     def self.zero : IntervalMonthDayNano
       new(0_i32, 0_i32, 0_i64)
     end
 
+    # Component-wise wrapping addition of two intervals.
     def +(other : IntervalMonthDayNano) : IntervalMonthDayNano
       IntervalMonthDayNano.new(
         @months &+ other.months,
@@ -82,6 +96,7 @@ module Arrow
       )
     end
 
+    # Component-wise wrapping subtraction of two intervals.
     def -(other : IntervalMonthDayNano) : IntervalMonthDayNano
       IntervalMonthDayNano.new(
         @months &- other.months,
@@ -90,6 +105,7 @@ module Arrow
       )
     end
 
+    # Component-wise wrapping negation of this interval.
     def - : IntervalMonthDayNano
       IntervalMonthDayNano.new(0_i32 &- @months, 0_i32 &- @days, 0_i64 &- @nanoseconds)
     end
@@ -119,18 +135,28 @@ module Arrow
   # - `IntervalUnit::YearMonth`: 4-byte `Int32` months
   # - `IntervalUnit::DayTime`: 8-byte `{days : Int32, milliseconds : Int32}` (`IntervalDayTime` / `Int64`)
   # - `IntervalUnit::MonthDayNano`: 16-byte `{months : Int32, days : Int32, nanoseconds : Int64}` (`IntervalMonthDayNano`)
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # arr = Arrow::IntervalArray.from_year_month([12_i32, nil, 6_i32], pool: pool)
+  # arr.year_month_at(0) # => 12
+  # arr.release
+  # ```
   class IntervalArray < ColumnArray
     include ArrayElements(IntervalMonthDayNano?)
 
     getter data_type : DataType
+    # Backing 64-byte aligned buffer holding `length` contiguous interval payloads.
     getter values : AlignedBuffer
     getter validity : ValidityBitmap?
     getter length : Int32
 
+    # Returns the `IntervalUnit` (`YearMonth`, `DayTime`, or `MonthDayNano`) of this array.
     def unit : IntervalUnit
       @data_type.interval_unit || IntervalUnit::MonthDayNano
     end
 
+    # Returns the fixed element byte width (`4` for `YearMonth`, `8` for `DayTime`, `16` for `MonthDayNano`).
     def byte_width : Int32
       case unit
       when .year_month?     then 4
@@ -140,6 +166,7 @@ module Arrow
       end
     end
 
+    # Builds a `YearMonth` `IntervalArray` from an enumerable of nullable month counts (`Int32?`).
     def self.from_year_month(
       items : Enumerable(Int32?),
       pool : MemoryPool = MemoryPool.default,
@@ -169,6 +196,7 @@ module Arrow
       end
     end
 
+    # Builds a `DayTime` `IntervalArray` from an enumerable of nullable `IntervalDayTime?` values.
     def self.from_day_time(
       items : Enumerable(IntervalDayTime?),
       pool : MemoryPool = MemoryPool.default,
@@ -198,6 +226,7 @@ module Arrow
       end
     end
 
+    # Builds a `DayTime` `IntervalArray` from an enumerable of nullable packed `Int64?` values.
     def self.from_day_time_i64(
       items : Enumerable(Int64?),
       pool : MemoryPool = MemoryPool.default,
@@ -227,6 +256,7 @@ module Arrow
       end
     end
 
+    # Builds a `MonthDayNano` `IntervalArray` from an enumerable of nullable `IntervalMonthDayNano?` values.
     def self.from_month_day_nano(
       items : Enumerable(IntervalMonthDayNano?),
       pool : MemoryPool = MemoryPool.default,
@@ -256,6 +286,7 @@ module Arrow
       end
     end
 
+    # Wraps an off-GC `values` buffer of `length` intervals with optional `validity` and `data_type`.
     def initialize(
       @values : AlignedBuffer,
       @length : Int32,
@@ -277,46 +308,55 @@ module Arrow
       end
     end
 
+    # Returns a raw `Pointer(Int32)` view of the buffer for `YearMonth` intervals.
     @[AlwaysInline]
     def year_month_ptr : Pointer(Int32)
       @values.as_ptr(Int32)
     end
 
+    # Returns a raw `Pointer(IntervalDayTime)` view of the buffer for `DayTime` intervals.
     @[AlwaysInline]
     def day_time_ptr : Pointer(IntervalDayTime)
       @values.as_ptr(IntervalDayTime)
     end
 
+    # Returns a raw packed `Pointer(Int64)` view of the buffer for `DayTime` intervals.
     @[AlwaysInline]
     def day_time_i64_ptr : Pointer(Int64)
       @values.as_ptr(Int64)
     end
 
+    # Returns a raw `Pointer(IntervalMonthDayNano)` view of the buffer for `MonthDayNano` intervals.
     @[AlwaysInline]
     def month_day_nano_ptr : Pointer(IntervalMonthDayNano)
       @values.as_ptr(IntervalMonthDayNano)
     end
 
+    # Returns the raw `Int32` month count at `index` without null or unit checks.
     @[AlwaysInline]
     def raw_year_month(index : Int32) : Int32
       year_month_ptr[index]
     end
 
+    # Returns the raw `IntervalDayTime` at `index` without null or unit checks.
     @[AlwaysInline]
     def raw_day_time(index : Int32) : IntervalDayTime
       day_time_ptr[index]
     end
 
+    # Returns the raw packed `Int64` `DayTime` payload at `index` without null or unit checks.
     @[AlwaysInline]
     def raw_day_time_i64(index : Int32) : Int64
       day_time_i64_ptr[index]
     end
 
+    # Returns the raw `IntervalMonthDayNano` at `index` without null or unit checks.
     @[AlwaysInline]
     def raw_month_day_nano(index : Int32) : IntervalMonthDayNano
       month_day_nano_ptr[index]
     end
 
+    # Bounds- and unit-checked `YearMonth` lookup at `index`, returning `nil` if null.
     def year_month_at(index : Int32) : Int32?
       check_bounds!(index)
       raise TypeError.new("Expected Interval(YearMonth), got #{@data_type}") unless unit.year_month?
@@ -324,6 +364,7 @@ module Arrow
       year_month_ptr[index]
     end
 
+    # Bounds- and unit-checked `DayTime` lookup at `index`, returning `nil` if null.
     def day_time_at(index : Int32) : IntervalDayTime?
       check_bounds!(index)
       raise TypeError.new("Expected Interval(DayTime), got #{@data_type}") unless unit.day_time?
@@ -331,6 +372,7 @@ module Arrow
       day_time_ptr[index]
     end
 
+    # Bounds- and unit-checked `MonthDayNano` lookup at `index`, returning `nil` if null.
     def month_day_nano_at(index : Int32) : IntervalMonthDayNano?
       check_bounds!(index)
       raise TypeError.new("Expected Interval(MonthDayNano), got #{@data_type}") unless unit.month_day_nano?
@@ -424,10 +466,14 @@ module Arrow
 
   # Streaming builder for `IntervalArray`.
   class IntervalArrayBuilder
+    # Number of milliseconds in a standard 24-hour day (`86_400_000`).
     MS_PER_DAY = 86_400_000_i64
 
+    # Number of interval elements currently appended.
     getter length : Int32 = 0
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
+    # `DataType::Interval(unit)` descriptor for the finished array.
     getter data_type : DataType
 
     @ym_values : TypedBufferBuilder(Int32)? = nil
@@ -435,6 +481,7 @@ module Arrow
     @mdn_values : TypedBufferBuilder(IntervalMonthDayNano)? = nil
     @validity : ValidityBitmapBuilder
 
+    # Creates a new `IntervalArrayBuilder` for the given `IntervalUnit`.
     def initialize(
       unit : IntervalUnit = IntervalUnit::MonthDayNano,
       initial_capacity : Int32 = 64,
@@ -452,10 +499,12 @@ module Arrow
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
     end
 
+    # Returns the `IntervalUnit` targeted by this builder.
     def unit : IntervalUnit
       @data_type.interval_unit || IntervalUnit::MonthDayNano
     end
 
+    # Appends a `YearMonth` month count (raises `TypeError` for other units).
     def append_year_month(months : Int32) : Nil
       raise TypeError.new("Expected Interval(YearMonth), got #{@data_type}") unless unit.year_month?
       @ym_values.not_nil!.append(months)
@@ -463,6 +512,7 @@ module Arrow
       @length += 1
     end
 
+    # Appends an `IntervalDayTime` value (raises `TypeError` for other units).
     def append_day_time(value : IntervalDayTime) : Nil
       raise TypeError.new("Expected Interval(DayTime), got #{@data_type}") unless unit.day_time?
       @dt_values.not_nil!.append(value)
@@ -470,6 +520,7 @@ module Arrow
       @length += 1
     end
 
+    # Appends a packed `Int64` `DayTime` payload (raises `TypeError` for other units).
     def append_day_time_i64(value : Int64) : Nil
       raise TypeError.new("Expected Interval(DayTime), got #{@data_type}") unless unit.day_time?
       @dt_values.not_nil!.append(IntervalDayTime.from_i64(value))
@@ -477,6 +528,7 @@ module Arrow
       @length += 1
     end
 
+    # Appends an `IntervalMonthDayNano` value (raises `TypeError` for other units).
     def append_month_day_nano(value : IntervalMonthDayNano) : Nil
       raise TypeError.new("Expected Interval(MonthDayNano), got #{@data_type}") unless unit.month_day_nano?
       @mdn_values.not_nil!.append(value)
@@ -484,6 +536,7 @@ module Arrow
       @length += 1
     end
 
+    # Appends an `IntervalMonthDayNano`, converting it into this builder's target `#unit`.
     def append(value : IntervalMonthDayNano) : Nil
       case unit
       when .year_month?
@@ -504,6 +557,7 @@ module Arrow
       end
     end
 
+    # Appends a null interval entry.
     def append_null : Nil
       case unit
       when .year_month?
@@ -517,6 +571,7 @@ module Arrow
       @length += 1
     end
 
+    # Finalizes the builder, transferring buffer ownership to a new `IntervalArray`.
     def finish : IntervalArray
       len = @length
       @length = 0
@@ -537,6 +592,7 @@ module Arrow
       end
     end
 
+    # Releases all internal buffers and resets this builder to empty.
     def release : Nil
       @ym_values.try(&.release)
       @dt_values.try(&.release)

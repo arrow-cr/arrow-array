@@ -22,7 +22,9 @@ module Arrow
   class SelectionVector
     include ArrayElements(UInt32)
 
+    # Off-GC buffer holding `length` contiguous `UInt32` row indices.
     getter indices : AlignedBuffer
+    # Number of selected row indices in this vector.
     getter length : Int32
 
     # Constructs a `SelectionVector` from an enumerable of `UInt32` row indices.
@@ -164,6 +166,7 @@ module Arrow
       SelectionVector.new(buf, count)
     end
 
+    # Wraps an off-GC `indices` buffer containing `length` `UInt32` row indices.
     def initialize(@indices : AlignedBuffer, @length : Int32)
       raise ArgumentError.new("Negative SelectionVector length: #{@length}") if @length < 0
       needed_bytes = @length.to_i64 * sizeof(UInt32).to_i64
@@ -226,6 +229,7 @@ module Arrow
       SelectionVector.new(buf, len)
     end
 
+    # Returns a zero-copy sub-selection covering `[offset, offset + len)`.
     def slice(offset : Int32, len : Int32) : SelectionVector
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new(
@@ -241,10 +245,12 @@ module Arrow
       Array(UInt32).new(@length) { |i| ptr[i] }
     end
 
+    # Retains a new handle sharing the underlying `#indices` buffer.
     def retain : SelectionVector
       SelectionVector.new(@indices.retain, @length)
     end
 
+    # Releases this handle's reference to the underlying `#indices` buffer.
     def release : Nil
       @indices.release
     end

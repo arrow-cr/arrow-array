@@ -4,10 +4,21 @@ module Arrow
   # O(1)-memory broadcast array wrapping a single-element `ColumnArray`.
   # Used for literals (e.g., `col("price") * 2.0`) so constant values are never
   # expanded into full N-row buffers unless materialized.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # scalar = Arrow::Int64Array.from_values([42_i64], pool: pool)
+  # const = Arrow::ConstantArray.new(scalar, 100)
+  # const.length     # => 100
+  # const.null_count # => 0
+  # const.release
+  # ```
   class ConstantArray < ColumnArray
+    # Underlying length-1 `ColumnArray` holding the broadcast scalar value.
     getter value : ColumnArray
     getter length : Int32
 
+    # Creates a `ConstantArray` broadcasting the single element of `value` across `length` logical rows.
     def initialize(@value : ColumnArray, @length : Int32)
       raise ArgumentError.new("ConstantArray requires a length-1 value array, got #{@value.length}") unless @value.length == 1
       raise ArgumentError.new("Negative ConstantArray length: #{@length}") if @length < 0

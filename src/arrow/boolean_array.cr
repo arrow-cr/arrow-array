@@ -13,6 +13,7 @@ module Arrow
   class BooleanArray < ColumnArray
     include ArrayElements(Bool?)
 
+    # Bit-packed `ValidityBitmap` storing the boolean values (`1` = `true`, `0` = `false`).
     getter values : ValidityBitmap
     getter validity : ValidityBitmap?
     getter length : Int32
@@ -21,6 +22,7 @@ module Arrow
       DataType.boolean
     end
 
+    # Builds a non-null `BooleanArray` from an enumerable of booleans.
     def self.from_values(
       items : Enumerable(Bool),
       pool : MemoryPool = MemoryPool.default,
@@ -29,6 +31,8 @@ module Arrow
       new(bm, nil, bm.length)
     end
 
+    # Builds a nullable `BooleanArray` from an enumerable of `Bool?`, allocating
+    # a validity bitmap only if at least one element is `nil`.
     def self.from_nullable(
       items : Enumerable(Bool?),
       pool : MemoryPool = MemoryPool.default,
@@ -61,6 +65,7 @@ module Arrow
       end
     end
 
+    # Wraps a bit-packed `values` bitmap and optional `validity` bitmap as a `BooleanArray`.
     def initialize(
       @values : ValidityBitmap,
       @validity : ValidityBitmap? = nil,
@@ -75,6 +80,7 @@ module Arrow
       end
     end
 
+    # Returns the raw boolean bit at `index` without checking nullability.
     @[AlwaysInline]
     def raw_value(index : Int32) : Bool
       @values.valid?(index)
@@ -184,8 +190,20 @@ module Arrow
   end
 
   # Growable bit-packed builder for `BooleanArray`.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # b = Arrow::BooleanArrayBuilder.new(4, pool: pool)
+  # b.append(true)
+  # b.append_null
+  # arr = b.finish
+  # arr.to_a # => [true, nil]
+  # arr.release
+  # ```
   class BooleanArrayBuilder
+    # Number of elements currently appended to this builder.
     getter length : Int32 = 0
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
 
     @values_buf : AlignedBuffer? = nil
@@ -193,6 +211,7 @@ module Arrow
     @capacity_bits : Int64 = 0_i64
     @validity : ValidityBitmapBuilder? = nil
 
+    # Creates a new `BooleanArrayBuilder` pre-allocating space for `initial_capacity` bits.
     def initialize(initial_capacity : Int32 = 64, @pool : MemoryPool = MemoryPool.default)
       raise ArgumentError.new("Negative BooleanArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
       if initial_capacity > 0
@@ -204,6 +223,7 @@ module Arrow
       end
     end
 
+    # Appends a non-null boolean `value`.
     @[AlwaysInline]
     def append(value : Bool) : Nil
       len = @length
@@ -215,6 +235,7 @@ module Arrow
       @length = len &+ 1
     end
 
+    # Appends a null entry, lazily materializing the validity bitmap on first null.
     @[AlwaysInline]
     def append_null : Nil
       len = @length
@@ -224,6 +245,7 @@ module Arrow
       @length = len &+ 1
     end
 
+    # Appends `value` if non-nil, or a null entry otherwise.
     @[AlwaysInline]
     def append_nullable(value : Bool?) : Nil
       if value.nil?
@@ -233,6 +255,7 @@ module Arrow
       end
     end
 
+    # Finalizes the builder, transferring buffer ownership to a new `BooleanArray`.
     def finish : BooleanArray
       len = @length
       buf = @values_buf
@@ -260,6 +283,7 @@ module Arrow
       end
     end
 
+    # Releases all internal buffers and resets this builder to empty.
     def release : Nil
       if buf = @values_buf
         @values_buf = nil

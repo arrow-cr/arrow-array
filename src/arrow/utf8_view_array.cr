@@ -22,13 +22,19 @@ module Arrow
   # buffers. Use `Utf8ViewArray#equals_bytes?` or comparison kernels to compare
   # string values.
   struct StringView
+    # Maximum byte length stored directly inline inside the 16-byte `StringView` slot.
     INLINE_MAX_LEN = 12
 
+    # Total payload length in bytes.
     property length : Int32
+    # First 4 payload bytes (little-endian `UInt32`, zero-padded if `length < 4`).
     property prefix : UInt32
-    property word_a : Int32 # inline bytes 4..7 OR buffer_index
-    property word_b : Int32 # inline bytes 8..11 OR byte offset
+    # Inline bytes `4..7` when `#inline?` is `true`, or out-of-line `#buffer_index` otherwise.
+    property word_a : Int32
+    # Inline bytes `8..11` when `#inline?` is `true`, or out-of-line `#buffer_offset` otherwise.
+    property word_b : Int32
 
+    # Creates a 16-byte `StringView` slot from raw fields (defaults to an empty inline view).
     def initialize(
       @length : Int32 = 0,
       @prefix : UInt32 = 0_u32,
@@ -37,16 +43,19 @@ module Arrow
     )
     end
 
+    # Returns `true` if the payload bytes are stored inline inside this slot (`length <= 12`).
     @[AlwaysInline]
     def inline? : Bool
       @length <= INLINE_MAX_LEN
     end
 
+    # Returns the index into `data_buffers` for an out-of-line view (`#word_a`).
     @[AlwaysInline]
     def buffer_index : Int32
       @word_a
     end
 
+    # Returns the byte offset within the target data buffer for an out-of-line view (`#word_b`).
     @[AlwaysInline]
     def buffer_offset : Int32
       @word_b
@@ -62,6 +71,7 @@ module Arrow
       make_inline_unchecked(ptr, len)
     end
 
+    # Builds an inline `StringView` assuming caller already verified `0 <= len <= INLINE_MAX_LEN`.
     @[AlwaysInline]
     def self.make_inline_unchecked(ptr : Pointer(UInt8), len : Int32) : StringView
       view = StringView.new(len, 0_u32, 0, 0)
@@ -89,6 +99,7 @@ module Arrow
       make_outline_unchecked(ptr, len, buffer_index, offset)
     end
 
+    # Builds an out-of-line `StringView` assuming caller already verified `len >= 4`.
     @[AlwaysInline]
     def self.make_outline_unchecked(ptr : Pointer(UInt8), len : Int32, buffer_index : Int32, offset : Int32) : StringView
       prefix = 0_u32
@@ -117,7 +128,9 @@ module Arrow
   class Utf8ViewArray < ColumnArray
     include ArrayElements(String?)
 
+    # Off-GC buffer holding `length` contiguous 16-byte `StringView` slots.
     getter views : AlignedBuffer
+    # Out-of-line off-GC UTF-8 payload blocks referenced by views longer than 12 bytes.
     getter data_buffers : Array(AlignedBuffer)
     getter validity : ValidityBitmap?
     getter length : Int32
@@ -126,6 +139,7 @@ module Arrow
       DataType.utf8_view
     end
 
+    # Builds a non-null `Utf8ViewArray` from an enumerable of UTF-8 strings.
     def self.from_values(
       items : Enumerable(String),
       pool : MemoryPool = MemoryPool.default,
@@ -141,6 +155,7 @@ module Arrow
       end
     end
 
+    # Builds a nullable `Utf8ViewArray` from an enumerable of `String?`.
     def self.from_nullable(
       items : Enumerable(String?),
       pool : MemoryPool = MemoryPool.default,
@@ -156,6 +171,7 @@ module Arrow
       end
     end
 
+    # Wraps `views`, `data_buffers`, and an optional `validity` bitmap as a `Utf8ViewArray`.
     def initialize(
       @views : AlignedBuffer,
       @data_buffers : Array(AlignedBuffer),
@@ -174,6 +190,7 @@ module Arrow
       end
     end
 
+    # Returns a raw typed pointer to the 16-byte `StringView` slot buffer.
     @[AlwaysInline]
     def views_ptr : Pointer(StringView)
       @views.as_ptr(StringView)
@@ -330,10 +347,23 @@ module Arrow
 
   # Streaming builder for `Utf8ViewArray`.
   # Packs out-of-line string payloads (> 12 bytes) into 64 KiB off-GC data blocks.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # b = Arrow::Utf8ViewArrayBuilder.new(4, pool: pool)
+  # b.append("hello")
+  # b.append_null
+  # arr = b.finish
+  # arr.to_a # => ["hello", nil]
+  # arr.release
+  # ```
   class Utf8ViewArrayBuilder
+    # Default byte capacity (64 KiB) for each out-of-line UTF-8 payload block.
     DEFAULT_BLOCK_SIZE = 64 * 1024
 
+    # Number of string elements currently appended.
     getter length : Int32 = 0
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
 
     @views_alloc : RawAllocation? = nil
@@ -347,6 +377,7 @@ module Arrow
     @block_cap : Int32 = 0
     @block_size : Int32
 
+    # Creates a new `Utf8ViewArrayBuilder` pre-allocating `initial_capacity` view slots.
     def initialize(
       initial_capacity : Int32 = 64,
       @pool : MemoryPool = MemoryPool.default,
@@ -363,11 +394,13 @@ module Arrow
       @completed_blocks = [] of AlignedBuffer
     end
 
+    # Appends a non-null UTF-8 `String`.
     @[AlwaysInline]
     def append(value : String) : Nil
       append_bytes(value.to_slice)
     end
 
+    # Appends raw UTF-8 `bytes`, storing payloads <= 12 bytes inline and larger ones in data blocks.
     @[AlwaysInline]
     def append_bytes(bytes : Bytes) : Nil
       idx = @length
@@ -420,6 +453,7 @@ module Arrow
       @length = idx &+ 1
     end
 
+    # Appends a null entry, lazily materializing the validity bitmap on first null.
     @[AlwaysInline]
     def append_null : Nil
       idx = @length
@@ -430,6 +464,7 @@ module Arrow
       @length = idx &+ 1
     end
 
+    # Appends `value` if non-nil, or a null entry otherwise.
     @[AlwaysInline]
     def append_nullable(value : String?) : Nil
       if value.nil?
@@ -439,6 +474,7 @@ module Arrow
       end
     end
 
+    # Finalizes the builder, transferring buffer ownership to a new `Utf8ViewArray`.
     def finish : Utf8ViewArray
       if cur_alloc = @block_alloc
         blen = @block_len
@@ -496,6 +532,7 @@ module Arrow
       end
     end
 
+    # Releases all internal buffers and resets this builder to empty.
     def release : Nil
       if alloc = @views_alloc
         @views_alloc = nil

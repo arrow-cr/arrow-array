@@ -12,10 +12,19 @@ module Arrow
   # Note: `Indexable` operations (`each`, `[]`, `unsafe_fetch`) copy bytes into
   # an owned `Bytes` slice per non-null element (never returning a dangling
   # `#raw_bytes` view). Use `#raw_bytes` or `#equals_bytes?` in hot paths.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # arr = Arrow::BinaryViewArray.from_values([Bytes[1, 2, 3], Bytes[4, 5]], pool: pool)
+  # arr.equals_bytes?(0, Bytes[1, 2, 3]) # => true
+  # arr.release
+  # ```
   class BinaryViewArray < ColumnArray
     include ArrayElements(Bytes?)
 
+    # Off-GC buffer holding `length` contiguous 16-byte `StringView` slots.
     getter views : AlignedBuffer
+    # Out-of-line off-GC data blocks referenced by views longer than 12 bytes.
     getter data_buffers : Array(AlignedBuffer)
     getter validity : ValidityBitmap?
     getter length : Int32
@@ -24,6 +33,7 @@ module Arrow
       DataType.binary_view
     end
 
+    # Builds a non-null `BinaryViewArray` from an enumerable of `Bytes`.
     def self.from_values(
       items : Enumerable(Bytes),
       pool : MemoryPool = MemoryPool.default,
@@ -39,6 +49,7 @@ module Arrow
       end
     end
 
+    # Builds a nullable `BinaryViewArray` from an enumerable of `Bytes?`.
     def self.from_nullable(
       items : Enumerable(Bytes?),
       pool : MemoryPool = MemoryPool.default,
@@ -54,6 +65,7 @@ module Arrow
       end
     end
 
+    # Wraps `views`, `data_buffers`, and an optional `validity` bitmap as a `BinaryViewArray`.
     def initialize(
       @views : AlignedBuffer,
       @data_buffers : Array(AlignedBuffer),
@@ -72,6 +84,7 @@ module Arrow
       end
     end
 
+    # Returns a raw typed pointer to the 16-byte `StringView` slot buffer.
     @[AlwaysInline]
     def views_ptr : Pointer(StringView)
       @views.as_ptr(StringView)
@@ -228,9 +241,12 @@ module Arrow
   # Streaming builder for `BinaryViewArray`.
   # Packs out-of-line binary payloads (> 12 bytes) into 64 KiB off-GC data blocks.
   class BinaryViewArrayBuilder
+    # Default byte capacity (64 KiB) for each out-of-line payload block.
     DEFAULT_BLOCK_SIZE = 64 * 1024
 
+    # Number of binary elements currently appended.
     getter length : Int32 = 0
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
 
     @views : TypedBufferBuilder(StringView)
@@ -239,6 +255,7 @@ module Arrow
     @current_block : BufferBuilder?
     @block_size : Int32
 
+    # Creates a new `BinaryViewArrayBuilder` pre-allocating `initial_capacity` view slots.
     def initialize(
       initial_capacity : Int32 = 64,
       @pool : MemoryPool = MemoryPool.default,
@@ -250,11 +267,13 @@ module Arrow
       @current_block = nil
     end
 
+    # Appends a non-null `Bytes` payload.
     @[AlwaysInline]
     def append(value : Bytes) : Nil
       append_bytes(value)
     end
 
+    # Appends raw `bytes`, storing payloads <= 12 bytes inline and larger ones in data blocks.
     def append_bytes(bytes : Bytes) : Nil
       len = bytes.size
       if len <= StringView::INLINE_MAX_LEN
@@ -272,6 +291,7 @@ module Arrow
       @length += 1
     end
 
+    # Appends a null entry.
     @[AlwaysInline]
     def append_null : Nil
       @views.append(StringView.new)
@@ -279,6 +299,7 @@ module Arrow
       @length += 1
     end
 
+    # Appends `value` if non-nil, or a null entry otherwise.
     @[AlwaysInline]
     def append_nullable(value : Bytes?) : Nil
       if value.nil?
@@ -288,6 +309,7 @@ module Arrow
       end
     end
 
+    # Finalizes the builder, transferring buffer ownership to a new `BinaryViewArray`.
     def finish : BinaryViewArray
       if cur = @current_block
         blen = cur.byte_length.to_i32
@@ -326,6 +348,7 @@ module Arrow
       end
     end
 
+    # Releases all internal buffers and resets this builder to empty.
     def release : Nil
       @views.release
       @validity.release

@@ -7,9 +7,18 @@ module Arrow
   # Elements exposed via `Indexable` (`[]`, `each`, `to_a`) are unscaled
   # `Int128?` values; use `#format_value` / `#format_value?` for scaled decimal
   # strings.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # arr = Arrow::Decimal128Array.from_values([12345_i128, -50_i128], precision: 10, scale: 2, pool: pool)
+  # arr.format_value(0) # => "123.45"
+  # arr.format_value(1) # => "-0.50"
+  # arr.release
+  # ```
   class Decimal128Array < ColumnArray
     include ArrayElements(Int128?)
 
+    # Fixed byte width of each `Decimal128` element (16 bytes / 128 bits).
     BYTE_WIDTH = 16
 
     # Precomputed powers of 10 from 10^0 .. 10^38 as `UInt128`.
@@ -20,14 +29,17 @@ module Arrow
     end
 
     getter data_type : DataType
+    # Backing 64-byte aligned buffer holding `length` contiguous `Int128` unscaled values.
     getter values : AlignedBuffer
     getter validity : ValidityBitmap?
     getter length : Int32
 
+    # Returns the total decimal precision (`1..38`) of this array.
     def precision : UInt8
       @data_type.decimal_precision
     end
 
+    # Returns the decimal scale (`-38..precision`) of this array.
     def scale : Int8
       @data_type.decimal_scale
     end
@@ -277,6 +289,7 @@ module Arrow
       b == 0x20_u8 || (b >= 0x09_u8 && b <= 0x0D_u8)
     end
 
+    # Builds a non-null `Decimal128Array` from an enumerable of unscaled `Int128` values.
     def self.from_values(
       items : Enumerable(Int128),
       precision : Int = 38,
@@ -300,6 +313,7 @@ module Arrow
       end
     end
 
+    # Builds a nullable `Decimal128Array` from an enumerable of unscaled `Int128?` values.
     def self.from_nullable(
       items : Enumerable(Int128?),
       precision : Int = 38,
@@ -333,6 +347,7 @@ module Arrow
       end
     end
 
+    # Wraps an off-GC `values` buffer of `length` `Int128` elements with optional `validity` and `data_type`.
     def initialize(
       @values : AlignedBuffer,
       @length : Int32,
@@ -354,16 +369,19 @@ module Arrow
       end
     end
 
+    # Returns a raw typed pointer to the underlying `Int128` element buffer.
     @[AlwaysInline]
     def values_ptr : Pointer(Int128)
       @values.as_ptr(Int128)
     end
 
+    # Returns a zero-copy `Slice(Int128)` view over all `length` unscaled values.
     @[AlwaysInline]
     def to_slice : Slice(Int128)
       @values.as_slice(Int128, @length)
     end
 
+    # Returns the raw unscaled `Int128` value at `index` without checking nullability.
     @[AlwaysInline]
     def raw_value(index : Int32) : Int128
       values_ptr[index]
@@ -376,6 +394,8 @@ module Arrow
       null?(i) ? nil : values_ptr[i]
     end
 
+    # Formats the non-null decimal value at `index` as a scaled decimal string,
+    # raising if `index` is out of bounds or null.
     def format_value(index : Int32) : String
       if index < 0 || index >= @length
         raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
@@ -384,6 +404,7 @@ module Arrow
       Decimal128Array.format_i128(values_ptr[index], scale)
     end
 
+    # Formats the decimal value at `index` as a scaled decimal string, or returns `nil` if null.
     def format_value?(index : Int32) : String?
       if index < 0 || index >= @length
         raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
@@ -438,13 +459,17 @@ module Arrow
 
   # Growable zero-boxing builder for `Decimal128Array`.
   class Decimal128ArrayBuilder
+    # Number of decimal elements currently appended.
     getter length : Int32 = 0
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
+    # `DataType::Decimal128(precision, scale)` descriptor for the finished array.
     getter data_type : DataType
 
     @values : TypedBufferBuilder(Int128)
     @validity : ValidityBitmapBuilder
 
+    # Creates a new builder for `data_type` (`DataType::Decimal128`).
     def initialize(
       @data_type : DataType = DataType.decimal128,
       initial_capacity : Int32 = 64,
@@ -457,6 +482,7 @@ module Arrow
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
     end
 
+    # Creates a new builder configured with decimal `precision` and `scale`.
     def initialize(
       precision : Int,
       scale : Int,
@@ -468,6 +494,7 @@ module Arrow
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
     end
 
+    # Appends a non-null unscaled `Int128` value.
     @[AlwaysInline]
     def append(value : Int128) : Nil
       @values.append(value)
@@ -475,10 +502,12 @@ module Arrow
       @length += 1
     end
 
+    # Parses decimal string `str` using `#data_type`'s precision/scale and appends it.
     def append_parsed(str : String) : Nil
       append(Decimal128Array.parse(str, @data_type.decimal_precision, @data_type.decimal_scale))
     end
 
+    # Appends a null entry.
     @[AlwaysInline]
     def append_null : Nil
       @values.append(0_i128)
@@ -486,6 +515,7 @@ module Arrow
       @length += 1
     end
 
+    # Appends `value` if non-nil, or a null entry otherwise.
     @[AlwaysInline]
     def append_nullable(value : Int128?) : Nil
       if value.nil?
@@ -495,6 +525,7 @@ module Arrow
       end
     end
 
+    # Finalizes the builder, transferring buffer ownership to a new `Decimal128Array`.
     def finish : Decimal128Array
       len = @length
       @length = 0
@@ -510,6 +541,7 @@ module Arrow
       end
     end
 
+    # Releases all internal buffers and resets this builder to empty.
     def release : Nil
       @values.release
       @validity.release

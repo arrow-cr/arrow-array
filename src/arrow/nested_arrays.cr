@@ -12,14 +12,26 @@ module Arrow
   #   Row `i` owns elements `offsets[offset + i] ... offsets[offset + i + 1]` in `values`.
   # - `values`: flat child `ColumnArray` holding concatenated list elements.
   # - `validity`: optional `ValidityBitmap` for null list rows.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # list = Arrow::ListArray.from_int64_lists([[1_i64, 2_i64], nil, [3_i64]], pool: pool)
+  # list.list_length(0) # => 2
+  # list.null?(1)       # => true
+  # list.release
+  # ```
   class ListArray < ColumnArray
     getter data_type : DataType
+    # Off-GC `Int32` offset buffer of length `>= offset + length + 1`.
     getter offsets : AlignedBuffer
+    # Flat child `ColumnArray` storing concatenated list elements.
     getter values : ColumnArray
     getter validity : ValidityBitmap?
+    # Starting logical row offset into `#offsets` (non-zero after `#slice`).
     getter offset : Int32
     getter length : Int32
 
+    # Wraps `offsets`, child `values`, and optional `validity` into a `ListArray`.
     def initialize(
       @offsets : AlignedBuffer,
       @values : ColumnArray,
@@ -262,8 +274,11 @@ module Arrow
   # Caller appends element counts (`append_list`) or nulls (`append_null`),
   # then supplies the completed flat child `values` array to `#finish`.
   class ListArrayBuilder
+    # Number of list rows currently appended.
     getter length : Int32 = 0
+    # Cumulative child element offset written to the offsets buffer so far.
     getter current_offset : Int32 = 0
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
 
     @off_alloc : RawAllocation? = nil
@@ -271,6 +286,7 @@ module Arrow
     @off_cap : Int32 = 0
     @validity : ValidityBitmapBuilder? = nil
 
+    # Creates a new `ListArrayBuilder` pre-allocating space for `initial_capacity` list rows.
     def initialize(initial_capacity : Int32 = 64, @pool : MemoryPool = MemoryPool.default)
       raise ArgumentError.new("Negative ListArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
       cap = initial_capacity < Int32::MAX ? initial_capacity + 1 : Int32::MAX
@@ -281,6 +297,7 @@ module Arrow
       @off_ptr[0] = 0_i32
     end
 
+    # Appends a non-null list row spanning `element_count` elements in the flat child array.
     @[AlwaysInline]
     def append_list(element_count : Int32) : Nil
       raise ArgumentError.new("Negative list element_count: #{element_count}") if element_count < 0
@@ -298,6 +315,7 @@ module Arrow
       @length = len &+ 1
     end
 
+    # Appends a null list row (advancing the offset by 0 elements).
     @[AlwaysInline]
     def append_null : Nil
       len = @length
@@ -345,6 +363,7 @@ module Arrow
       end
     end
 
+    # Releases all internal offset and validity buffers and resets this builder.
     def release : Nil
       if alloc = @off_alloc
         @off_alloc = nil
@@ -397,15 +416,27 @@ module Arrow
   #
   # Owns equal-length child `ColumnArray`s and an optional struct-level
   # `ValidityBitmap`.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # ids = Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)
+  # tags = Arrow::Utf8ViewArray.from_values(["a", "b"], pool: pool)
+  # st = Arrow::StructArray.new(["id", "tag"], [ids, tags] of Arrow::ColumnArray)
+  # st.field_count # => 2
+  # st.release
+  # ```
   class StructArray < ColumnArray
     getter data_type : DataType
+    # Ordered list of struct child field names.
     getter field_names : Array(String)
+    # Ordered list of owned equal-length child `ColumnArray`s.
     getter children : Array(ColumnArray)
     getter validity : ValidityBitmap?
     getter length : Int32
 
     @name_to_index : Hash(String, Int32)
 
+    # Creates a `StructArray` owning `children` paired with `field_names` and an optional `validity` bitmap.
     def initialize(
       field_names : Array(String),
       @children : Array(ColumnArray),
@@ -460,10 +491,12 @@ module Arrow
     )
     end
 
+    # Returns the number of child fields in this struct.
     def field_count : Int32
       @children.size
     end
 
+    # Returns the child `ColumnArray` named `name`, raising `SchemaError` if absent.
     def child(name : String) : ColumnArray
       idx = @name_to_index[name]? || raise SchemaError.new(
         "Struct field #{name.inspect} not found in [#{@field_names.join(", ")}]"
@@ -471,6 +504,7 @@ module Arrow
       @children[idx]
     end
 
+    # Returns the child `ColumnArray` at zero-based position `idx`.
     def child(idx : Int32) : ColumnArray
       if idx < 0 || idx >= @children.size
         raise IndexOutOfBoundsError.new(
@@ -537,12 +571,16 @@ module Arrow
   # Caller appends per-row validity (`append` / `append_valid` / `append_null`),
   # then supplies the completed equal-length child arrays to `#finish`.
   class StructArrayBuilder
+    # Ordered list of struct child field names.
     getter field_names : Array(String)
+    # Number of struct rows currently appended.
     getter length : Int32 = 0
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
 
     @validity : ValidityBitmapBuilder
 
+    # Creates a new `StructArrayBuilder` for the given `field_names`.
     def initialize(
       field_names : Array(String),
       initial_capacity : Int32 = 64,
@@ -552,17 +590,20 @@ module Arrow
       @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
     end
 
+    # Appends a struct row with validity bit `valid` (`true` = non-null, `false` = null).
     @[AlwaysInline]
     def append(valid : Bool = true) : Nil
       @validity.append(valid)
       @length += 1
     end
 
+    # Appends a non-null struct row.
     @[AlwaysInline]
     def append_valid : Nil
       append(true)
     end
 
+    # Appends a null struct row.
     @[AlwaysInline]
     def append_null : Nil
       append(false)
@@ -581,6 +622,7 @@ module Arrow
       end
     end
 
+    # Releases the internal validity builder and resets length to 0.
     def release : Nil
       @validity.release
       @length = 0
@@ -594,14 +636,30 @@ module Arrow
   #   Row `i` owns entries `offsets[offset + i] ... offsets[offset + i + 1]` in `entries`.
   # - `entries`: flat `StructArray<key: K, value: V>` holding concatenated key-value pairs.
   # - `validity`: optional `ValidityBitmap` for null map rows.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # mb = Arrow::MapArrayBuilder.new(2, pool: pool)
+  # mb.append_map(2)
+  # mb.append_null
+  # keys = Arrow::Utf8ViewArray.from_values(["a", "b"], pool: pool)
+  # vals = Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)
+  # map = mb.finish(keys, vals)
+  # map.map_length(0) # => 2
+  # map.release
+  # ```
   class MapArray < ColumnArray
     getter data_type : DataType
+    # Off-GC `Int32` offset buffer of length `>= offset + length + 1`.
     getter offsets : AlignedBuffer
+    # Flat 2-field `StructArray<key, value>` holding concatenated map entries.
     getter entries : StructArray
     getter validity : ValidityBitmap?
+    # Starting logical row offset into `#offsets` (non-zero after `#slice`).
     getter offset : Int32
     getter length : Int32
 
+    # Wraps `offsets`, 2-field `entries` struct array, and optional `validity` into a `MapArray`.
     def initialize(
       @offsets : AlignedBuffer,
       @entries : StructArray,
@@ -638,14 +696,17 @@ module Arrow
       @offsets.as_ptr(Int32) + @offset
     end
 
+    # Returns the flat key `ColumnArray` (`entries.child(0)`).
     def keys : ColumnArray
       @entries.child(0)
     end
 
+    # Returns the flat value `ColumnArray` (`entries.child(1)`).
     def values : ColumnArray
       @entries.child(1)
     end
 
+    # Returns the `{start_index, end_index}` range into `#entries` for logical row `i`.
     def entry_range(i : Int32) : {Int32, Int32}
       if i < 0 || i >= @length
         raise IndexOutOfBoundsError.new("Index #{i} out of bounds for MapArray length #{@length}")
@@ -654,10 +715,12 @@ module Arrow
       {ptr[i], ptr[i + 1]}
     end
 
+    # Alias for `#entry_range`.
     def value_range(i : Int32) : {Int32, Int32}
       entry_range(i)
     end
 
+    # Returns the number of key-value entries in map row `i` (`0` for null or empty maps).
     def map_length(i : Int32) : Int32
       if i < 0 || i >= @length
         raise IndexOutOfBoundsError.new("Index #{i} out of bounds for MapArray length #{@length}")
@@ -674,6 +737,8 @@ module Arrow
       @entries.slice(s, e - s)
     end
 
+    # Returns a zero-copy slice of `#entries` for row `i`, or `nil` if row `i` is null.
+    # Caller owns any non-nil returned `StructArray` handle and must `#release` it.
     def map_slice?(i : Int32) : StructArray?
       if i < 0 || i >= @length
         raise IndexOutOfBoundsError.new("Index #{i} out of bounds for MapArray length #{@length}")
@@ -682,11 +747,15 @@ module Arrow
       map_slice(i)
     end
 
+    # Returns a zero-copy slice of `#keys` for map row `i`.
+    # Caller owns the returned `ColumnArray` handle and must `#release` it.
     def keys_slice(i : Int32) : ColumnArray
       s, e = entry_range(i)
       keys.slice(s, e - s)
     end
 
+    # Returns a zero-copy slice of `#values` for map row `i`.
+    # Caller owns the returned `ColumnArray` handle and must `#release` it.
     def values_slice(i : Int32) : ColumnArray
       s, e = entry_range(i)
       values.slice(s, e - s)
@@ -741,13 +810,17 @@ module Arrow
 
   # Streaming offset & validity builder for `MapArray`.
   class MapArrayBuilder
+    # Number of map rows currently appended.
     getter length : Int32 = 0
+    # Cumulative entry offset written to the offsets buffer so far.
     getter current_offset : Int32 = 0
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
 
     @offsets : TypedBufferBuilder(Int32)
     @validity : ValidityBitmapBuilder
 
+    # Creates a new `MapArrayBuilder` pre-allocating space for `initial_capacity` map rows.
     def initialize(initial_capacity : Int32 = 64, @pool : MemoryPool = MemoryPool.default)
       raise ArgumentError.new("Negative MapArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
       cap = initial_capacity < Int32::MAX ? initial_capacity + 1 : Int32::MAX
@@ -756,6 +829,7 @@ module Arrow
       @offsets.append(0_i32)
     end
 
+    # Appends a non-null map row spanning `entry_count` key-value pairs.
     @[AlwaysInline]
     def append_map(entry_count : Int32) : Nil
       raise ArgumentError.new("Negative map entry_count: #{entry_count}") if entry_count < 0
@@ -768,6 +842,7 @@ module Arrow
       @length += 1
     end
 
+    # Appends a null map row (advancing the offset by 0 entries).
     @[AlwaysInline]
     def append_null : Nil
       @offsets.append(0_i32) if @offsets.empty?
@@ -817,6 +892,7 @@ module Arrow
       end
     end
 
+    # Releases all internal offset and validity buffers and resets this builder.
     def release : Nil
       @offsets.release
       @validity.release
@@ -829,12 +905,25 @@ module Arrow
   #
   # Compresses low-cardinality columns by storing dense `Int32` indices
   # (`keys`) pointing into a deduplicated dictionary (`values`).
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # raw = Arrow::Utf8ViewArray.from_values(["us", "eu", "us"], pool: pool)
+  # dict = Arrow::DictionaryArray.encode(raw, pool: pool)
+  # dict.dictionary_size    # => 2
+  # dict.value_string_at(1) # => "eu"
+  # dict.release
+  # raw.release
+  # ```
   class DictionaryArray < ColumnArray
     getter data_type : DataType
+    # Dense `Int32Array` of dictionary indices (one per logical row).
     getter keys : Int32Array
+    # Deduplicated dictionary value `ColumnArray` indexed by `#keys`.
     getter values : ColumnArray
     getter validity : ValidityBitmap?
 
+    # Creates a `DictionaryArray` from `keys`, dictionary `values`, and optional `validity`.
     def initialize(
       @keys : Int32Array,
       @values : ColumnArray,
@@ -873,6 +962,7 @@ module Arrow
       @keys.length
     end
 
+    # Returns the number of entries in the backing dictionary (`values.length`).
     def dictionary_size : Int32
       @values.length
     end

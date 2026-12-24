@@ -11,11 +11,16 @@ module Arrow
   # - `unique_count`: number of unique dictionary entries (`dictionary.length`)
   # - `code_count`: number of `UInt32` codes stored in `codes`
   struct DictionaryEncodingResult
+    # Deduplicated non-null dictionary values (`Utf8ViewArray` or `PrimitiveArray(T)`).
     getter dictionary : ColumnArray
+    # Off-GC `UInt32` code buffer of length `#code_count`.
     getter codes : AlignedBuffer
+    # Number of unique dictionary entries (`dictionary.length`).
     getter unique_count : Int32
+    # Number of `UInt32` codes stored in `#codes`.
     getter code_count : Int32
 
+    # Wraps an owned `dictionary` array and `codes` buffer produced by `DictionaryEncoder`.
     def initialize(
       @dictionary : ColumnArray,
       @codes : AlignedBuffer,
@@ -24,11 +29,13 @@ module Arrow
     )
     end
 
+    # Returns a raw typed pointer to the `UInt32` code buffer.
     @[AlwaysInline]
     def codes_ptr : Pointer(UInt32)
       @codes.as_ptr(UInt32)
     end
 
+    # Deterministically releases both `#dictionary` and `#codes` back to their `MemoryPool`.
     def release : Nil
       @dictionary.release
       @codes.release

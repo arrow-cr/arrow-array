@@ -16,10 +16,12 @@ module Arrow
     include ArrayElements(T?)
 
     getter data_type : DataType
+    # Backing 64-byte aligned buffer holding `length` contiguous elements of type `T`.
     getter values : AlignedBuffer
     getter validity : ValidityBitmap?
     getter length : Int32
 
+    # Returns the canonical `DataType` corresponding to element type `T`.
     def self.default_data_type : DataType
       {% if T == Int8 %}
         DataType.int8
@@ -101,6 +103,7 @@ module Arrow
       end
     end
 
+    # Wraps an off-GC `values` buffer of `length` elements with optional `validity` and `data_type`.
     def initialize(
       @values : AlignedBuffer,
       @length : Int32,
@@ -128,16 +131,19 @@ module Arrow
     )
     end
 
+    # Returns a raw typed pointer to the start of the element buffer.
     @[AlwaysInline]
     def values_ptr : Pointer(T)
       @values.as_ptr(T)
     end
 
+    # Returns a zero-copy `Slice(T)` view over all `length` elements (ignoring nulls).
     @[AlwaysInline]
     def to_slice : Slice(T)
       @values.as_slice(T, @length)
     end
 
+    # Returns the raw value at `index` without checking nullability.
     @[AlwaysInline]
     def raw_value(index : Int32) : T
       values_ptr[index]
@@ -223,9 +229,22 @@ module Arrow
   # Growable zero-boxing builder for `PrimitiveArray(T)`.
   # Flattens value pointer/capacity and lazily allocates `ValidityBitmapBuilder`
   # only upon the first null, eliminating pointer chasing on hot append loops.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # builder = Arrow::PrimitiveArrayBuilder(Int64).new(4, pool: pool)
+  # builder.append(10_i64)
+  # builder.append_null
+  # arr = builder.finish
+  # arr.to_a # => [10_i64, nil]
+  # arr.release
+  # ```
   class PrimitiveArrayBuilder(T)
+    # Number of elements currently appended to this builder.
     getter length : Int32 = 0
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
+    # Logical `DataType` attached to the finished array (e.g. `DataType.date32` for `Int32`).
     getter data_type : DataType
 
     @allocation : RawAllocation? = nil
@@ -233,6 +252,7 @@ module Arrow
     @capacity : Int32 = 0
     @validity : ValidityBitmapBuilder? = nil
 
+    # Creates a new `PrimitiveArrayBuilder(T)` pre-allocating space for `initial_capacity` elements.
     def initialize(
       initial_capacity : Int32 = 64,
       @pool : MemoryPool = MemoryPool.default,
@@ -249,6 +269,7 @@ module Arrow
       end
     end
 
+    # Appends a non-null `value` of type `T`.
     @[AlwaysInline]
     def append(value : T) : Nil
       len = @length
@@ -260,6 +281,7 @@ module Arrow
       @length = len &+ 1
     end
 
+    # Appends a null entry, lazily materializing the validity bitmap on first null.
     @[AlwaysInline]
     def append_null : Nil
       len = @length
@@ -270,6 +292,7 @@ module Arrow
       @length = len &+ 1
     end
 
+    # Appends `value` if non-nil, or a null entry otherwise.
     @[AlwaysInline]
     def append_nullable(value : T?) : Nil
       if value.nil?
@@ -279,6 +302,7 @@ module Arrow
       end
     end
 
+    # Finalizes the builder, transferring buffer ownership to a new `PrimitiveArray(T)`.
     def finish : PrimitiveArray(T)
       len = @length
       alloc = @allocation
@@ -311,6 +335,7 @@ module Arrow
       end
     end
 
+    # Releases all internal buffers and resets this builder to empty.
     def release : Nil
       if alloc = @allocation
         @allocation = nil
@@ -363,14 +388,24 @@ module Arrow
     end
   end
 
+  # Signed 8-bit integer columnar array (`PrimitiveArray(Int8)`).
   alias Int8Array = PrimitiveArray(Int8)
+  # Signed 16-bit integer columnar array (`PrimitiveArray(Int16)`).
   alias Int16Array = PrimitiveArray(Int16)
+  # Signed 32-bit integer columnar array (`PrimitiveArray(Int32)`).
   alias Int32Array = PrimitiveArray(Int32)
+  # Signed 64-bit integer columnar array (`PrimitiveArray(Int64)`).
   alias Int64Array = PrimitiveArray(Int64)
+  # Unsigned 8-bit integer columnar array (`PrimitiveArray(UInt8)`).
   alias UInt8Array = PrimitiveArray(UInt8)
+  # Unsigned 16-bit integer columnar array (`PrimitiveArray(UInt16)`).
   alias UInt16Array = PrimitiveArray(UInt16)
+  # Unsigned 32-bit integer columnar array (`PrimitiveArray(UInt32)`).
   alias UInt32Array = PrimitiveArray(UInt32)
+  # Unsigned 64-bit integer columnar array (`PrimitiveArray(UInt64)`).
   alias UInt64Array = PrimitiveArray(UInt64)
+  # 32-bit IEEE-754 floating-point columnar array (`PrimitiveArray(Float32)`).
   alias Float32Array = PrimitiveArray(Float32)
+  # 64-bit IEEE-754 floating-point columnar array (`PrimitiveArray(Float64)`).
   alias Float64Array = PrimitiveArray(Float64)
 end

@@ -26,12 +26,19 @@ module Arrow
   # batch.release
   # ```
   class RecordBatch
+    # Columnar `Schema` describing the names, types, and nullability of `#columns`.
     getter schema : Schema
+    # Ordered array of owned `ColumnArray`s matching `#schema`.
     getter columns : Array(ColumnArray)
+    # Physical length of every backing column array prior to `#selection` filtering.
     getter physical_row_count : Int32
+    # Optional late-materialization `SelectionVector` filtering/permuting physical rows.
     getter selection : SelectionVector?
+    # Optional signed `Int8` changelog operation column (e.g. insert/delete/update tags).
     getter ops : Int8Array?
 
+    # Validates `columns` against `schema` (lengths, data types, and non-nullable
+    # constraints) and constructs an owning `RecordBatch`.
     def initialize(
       @schema : Schema,
       @columns : Array(ColumnArray),

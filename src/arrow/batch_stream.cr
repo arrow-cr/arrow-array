@@ -83,6 +83,7 @@ module Arrow
   class LeasedBatch
     @batch : RecordBatch?
 
+    # Wraps `batch` in a cursor-managed lease.
     def initialize(batch : RecordBatch)
       @batch = batch
     end
@@ -115,50 +116,62 @@ module Arrow
       b
     end
 
+    # Returns the `Schema` of the leased batch.
     def schema : Schema
       batch.schema
     end
 
+    # Returns the `ColumnArray`s of the leased batch.
     def columns : Array(ColumnArray)
       batch.columns
     end
 
+    # Returns the logical row count of the leased batch.
     def row_count : Int32
       batch.row_count
     end
 
+    # Returns the physical row count of the leased batch.
     def physical_row_count : Int32
       batch.physical_row_count
     end
 
+    # Returns the number of columns in the leased batch.
     def column_count : Int32
       batch.column_count
     end
 
+    # Returns the optional `SelectionVector` attached to the leased batch.
     def selection : SelectionVector?
       batch.selection
     end
 
+    # Returns the optional changelog operation column attached to the leased batch.
     def ops : Int8Array?
       batch.ops
     end
 
+    # Returns `true` if the leased batch has zero logical rows.
     def empty? : Bool
       batch.empty?
     end
 
+    # Returns `true` if the leased batch has an attached `SelectionVector`.
     def filtered? : Bool
       batch.filtered?
     end
 
+    # Returns `true` if the leased batch carries changelog operation tags.
     def changelog? : Bool
       batch.changelog?
     end
 
+    # Returns the column array at zero-based position `index`.
     def [](index : Int32) : ColumnArray
       batch[index]
     end
 
+    # Returns the column array named `name`, raising `SchemaError` if absent.
     def [](name : String) : ColumnArray
       batch[name]
     end
@@ -195,9 +208,11 @@ module Arrow
     @current : LeasedBatch? = nil
     @closed : Bool = false
 
+    # Creates a `BatchCursor` iterating over `stream`.
     def initialize(@stream : BatchStream)
     end
 
+    # Returns the `Schema` shared by all batches in the underlying stream.
     def schema : Schema
       @stream.schema
     end
@@ -243,6 +258,7 @@ module Arrow
     @index : Int32 = 0
     @closed : Bool = false
 
+    # Creates an `ArrayBatchStream` taking ownership of `batches` conforming to `schema`.
     def initialize(@schema : Schema, batches : Array(RecordBatch) = [] of RecordBatch)
       @batches = Array(RecordBatch?).new(batches.size) { |i| batches[i] }
     end
@@ -318,6 +334,7 @@ module Arrow
     @batch : RecordBatch?
     @closed : Bool = false
 
+    # Creates a `SingleBatchStream` owning an optional single `batch` conforming to `schema`.
     def initialize(@schema : Schema, @batch : RecordBatch? = nil)
     end
 
