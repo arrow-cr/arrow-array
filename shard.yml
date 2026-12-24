@@ -10,10 +10,10 @@ description: |
 dependencies:
   arrow-buffer:
     github: arrow-cr/arrow-buffer
-    branch: main
+    version: ~> 1.0.0
   arrow-schema:
     github: arrow-cr/arrow-schema
-    branch: main
+    version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-array
 repository: https://github.com/arrow-cr/arrow-array
