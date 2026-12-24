@@ -11,6 +11,20 @@ module Arrow
   # A `RecordBatch` owns its column handles, optional selection handle, and
   # optional changelog `ops` handle. Call `#release` when an operator is done
   # with a batch to return off-GC buffers immediately to the `MemoryPool`.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # schema = Arrow::Schema.new([
+  #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+  #   Arrow::Field.new("score", Arrow::DataType.float64),
+  # ])
+  # batch = Arrow::RecordBatch.new(schema, [
+  #   Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+  #   Arrow::Float64Array.from_nullable([9.5, nil], pool: pool),
+  # ] of Arrow::ColumnArray)
+  # batch.row_count # => 2
+  # batch.release
+  # ```
   class RecordBatch
     getter schema : Schema
     getter columns : Array(ColumnArray)
@@ -81,6 +95,7 @@ module Arrow
       end
     end
 
+    # Returns `true` if this batch carries streaming changelog operation tags (`#ops`).
     def changelog? : Bool
       !@ops.nil?
     end
@@ -94,18 +109,22 @@ module Arrow
       end
     end
 
+    # Number of columns in this batch.
     def column_count : Int32
       @columns.size
     end
 
+    # Returns `true` if this batch has zero logical rows.
     def empty? : Bool
       row_count == 0
     end
 
+    # Returns `true` if a `SelectionVector` is attached to this batch.
     def filtered? : Bool
       !@selection.nil?
     end
 
+    # Returns the column array at zero-based position `index`.
     def [](index : Int32) : ColumnArray
       if index < 0 || index >= @columns.size
         raise IndexOutOfBoundsError.new("Column index #{index} out of bounds for RecordBatch width #{@columns.size}")
@@ -113,6 +132,7 @@ module Arrow
       @columns[index]
     end
 
+    # Returns the column array named `name`, raising `SchemaError` if absent.
     def [](name : String) : ColumnArray
       @columns[@schema.index_of(name)]
     end

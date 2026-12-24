@@ -5,6 +5,13 @@ module Arrow
   #
   # Element buffers live off-GC in `AlignedBuffer`, allowing LLVM to
   # auto-vectorize tight `Pointer(T)` loops to NEON/AVX2 SIMD instructions.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # arr = Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool)
+  # arr.to_slice.sum # => 60_i64
+  # arr.release
+  # ```
   class PrimitiveArray(T) < ColumnArray
     include ArrayElements(T?)
 
@@ -39,6 +46,7 @@ module Arrow
       {% end %}
     end
 
+    # Builds a non-null `PrimitiveArray(T)` by copying `items` into an off-GC `AlignedBuffer`.
     def self.from_values(
       items : Enumerable(T),
       pool : MemoryPool = MemoryPool.default,
@@ -59,6 +67,8 @@ module Arrow
       end
     end
 
+    # Builds a nullable `PrimitiveArray(T)` from an enumerable of `T?`,
+    # allocating a `ValidityBitmap` only if at least one element is `nil`.
     def self.from_nullable(
       items : Enumerable(T?),
       pool : MemoryPool = MemoryPool.default,

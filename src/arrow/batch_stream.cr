@@ -7,10 +7,23 @@ module Arrow
   # Each non-nil `RecordBatch` returned by `#next_batch` transfers ownership to the
   # caller, who is responsible for calling `#release` on it. Calling `#close`
   # releases any unconsumed buffered batches and underlying stream resources.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # schema = Arrow::Schema.new([Arrow::Field.new("v", Arrow::DataType.int64, nullable: false)])
+  # batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)] of Arrow::ColumnArray)
+  # stream = Arrow::SingleBatchStream.new(schema, batch)
+  # stream.with_batches do |cursor|
+  #   cursor.sum(&.row_count) # => 2
+  # end
+  # ```
   module BatchStream
+    # Returns the `Schema` shared by every `RecordBatch` yielded by this stream.
     abstract def schema : Schema
+    # Pulls the next owned `RecordBatch`, or returns `nil` at end-of-stream.
     abstract def next_batch : RecordBatch?
 
+    # Releases any buffered batches and underlying resources held by this stream.
     def close : Nil
     end
 

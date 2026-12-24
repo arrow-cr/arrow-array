@@ -4,17 +4,28 @@ module Arrow
   # Contiguous off-GC vector of active `UInt32` row indices for late
   # materialization (zero-copy filtering and row permutation).
   #
-  # When attached to a `RecordBatch`, `FilterExec` produces a new batch sharing
-  # the exact same column buffers while only allocating this tiny index vector.
+  # When attached to a `RecordBatch` via `RecordBatch#with_selection`,
+  # downstream operators share the exact same column buffers while only
+  # allocating this compact index vector.
   #
   # Note: `Indexable` methods (`each`, `[]`, etc.) are convenient for inspection;
   # hot paths should use `#indices_ptr`, `#to_slice`, or `#unsafe_fetch`.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # mask = Arrow::BooleanArray.from_values([true, false, true], pool: pool)
+  # sel = Arrow::SelectionVector.from_boolean_array(mask, pool: pool)
+  # sel.to_a # => [0_u32, 2_u32]
+  # sel.release
+  # mask.release
+  # ```
   class SelectionVector
     include ArrayElements(UInt32)
 
     getter indices : AlignedBuffer
     getter length : Int32
 
+    # Constructs a `SelectionVector` from an enumerable of `UInt32` row indices.
     def self.from_indices(
       items : Enumerable(UInt32),
       pool : MemoryPool = MemoryPool.default,
@@ -163,25 +174,30 @@ module Arrow
       end
     end
 
+    # Raw pointer to the contiguous `UInt32` index buffer.
     @[AlwaysInline]
     def indices_ptr : Pointer(UInt32)
       @indices.as_ptr(UInt32)
     end
 
+    # Zero-copy `Slice(UInt32)` view over the active row indices.
     @[AlwaysInline]
     def to_slice : Slice(UInt32)
       @indices.as_slice(UInt32, @length)
     end
 
+    # Unchecked element fetch used by `Indexable`.
     @[AlwaysInline]
     def unsafe_fetch(index : Int) : UInt32
       @indices.as_ptr(UInt32)[index.to_i32!]
     end
 
+    # Returns `true` if no rows are selected.
     def empty? : Bool
       @length == 0
     end
 
+    # Returns the fraction of `physical_rows` selected (`0.0..1.0`).
     def selectivity(physical_rows : Int32) : Float64
       return 1.0 if physical_rows == 0
       @length.to_f64 / physical_rows.to_f64

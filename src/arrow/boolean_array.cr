@@ -3,6 +3,13 @@ require "./array"
 module Arrow
   # Bit-packed columnar boolean array (`1` = true, `0` = false) with optional
   # validity bitmap for SQL three-valued logic.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # flags = Arrow::BooleanArray.from_nullable([true, nil, false, true], pool: pool)
+  # flags.true_count # => 2
+  # flags.release
+  # ```
   class BooleanArray < ColumnArray
     include ArrayElements(Bool?)
 

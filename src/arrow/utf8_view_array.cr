@@ -106,6 +106,14 @@ module Arrow
   # Note: `Indexable` operations (`each`, `[]`, `unsafe_fetch`) allocate a
   # Crystal `String` per non-null element. Use `#raw_bytes` or `#equals_bytes?`
   # in hot paths to avoid per-row heap allocations.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # arr = Arrow::Utf8ViewArray.from_nullable(["short", "a longer string exceeding 12 bytes", nil], pool: pool)
+  # arr[0]                                 # => "short"
+  # arr.equals_bytes?(0, "short".to_slice) # => true
+  # arr.release
+  # ```
   class Utf8ViewArray < ColumnArray
     include ArrayElements(String?)
 

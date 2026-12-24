@@ -29,19 +29,33 @@ module Arrow
   # Subclasses own zero or more `AlignedBuffer`s and an optional
   # `ValidityBitmap`. Callers in streaming operators should call `#release`
   # when done with an array so buffers recycle immediately into `MemoryPool`.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # col = Arrow::Int64Array.from_nullable([10_i64, nil, 30_i64], pool: pool)
+  # col.length     # => 3
+  # col.null_count # => 1
+  # col.release
+  # ```
   abstract class ColumnArray
+    # Returns the logical `Arrow::DataType` of this array.
     abstract def data_type : DataType
+    # Returns the number of logical elements in this array.
     abstract def length : Int32
+    # Returns the optional null-validity bitmap (`nil` means all elements are valid).
     abstract def validity : ValidityBitmap?
 
+    # Alias for `#length`.
     def size : Int32
       length
     end
 
+    # Returns `true` if this array contains zero elements.
     def empty? : Bool
       length == 0
     end
 
+    # Returns the number of null elements in this array.
     def null_count : Int32
       if v = validity
         v.null_count
@@ -50,6 +64,7 @@ module Arrow
       end
     end
 
+    # Returns `true` if the element at `index` is non-null.
     @[AlwaysInline]
     def valid?(index : Int32) : Bool
       if v = validity
@@ -59,6 +74,7 @@ module Arrow
       end
     end
 
+    # Returns `true` if the element at `index` is null.
     @[AlwaysInline]
     def null?(index : Int32) : Bool
       !valid?(index)
@@ -70,7 +86,7 @@ module Arrow
     # Returns a new handle sharing the underlying buffers (increments refcount).
     abstract def retain : ColumnArray
 
-    # Deterministically release of all underlying off-GC buffers.
+    # Deterministically releases all underlying off-GC buffers.
     abstract def release : Nil
 
     # Constructs an empty (length 0) `ColumnArray` for any `Arrow::DataType`.

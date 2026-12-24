@@ -40,6 +40,16 @@ module Arrow
   # Combines a stack-allocated 1024-slot pre-probe (for instant zero-allocation
   # rejection of high-cardinality columns) with pool-backed open-addressed flat
   # hash tables.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # col = Arrow::Utf8ViewArray.from_values(["us", "eu", "us", "eu", "us"], pool: pool)
+  # if res = Arrow::DictionaryEncoder.encode_utf8_view?(col, pool: pool)
+  #   res.unique_count # => 2
+  #   res.release
+  # end
+  # col.release
+  # ```
   module DictionaryEncoder
     extend self
 
