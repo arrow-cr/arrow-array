@@ -1,5 +1,5 @@
 name: arrow-array
-version: 1.0.1
+version: 1.0.2
 authors:
   - Stephen Belanger
 
@@ -10,10 +10,10 @@ description: |
 dependencies:
   arrow-buffer:
     github: arrow-cr/arrow-buffer
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-schema:
     github: arrow-cr/arrow-schema
-    version: ~> 1.0.0
+    version: ~> 1.0.2
 
 homepage: https://github.com/arrow-cr/arrow-array
 repository: https://github.com/arrow-cr/arrow-array
