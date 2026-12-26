@@ -65,12 +65,14 @@ module Arrow
       end
     end
 
-    # Wraps a bit-packed `values` bitmap and optional `validity` bitmap as a `BooleanArray`.
+    # Wraps a bit-packed `values` bitmap and optional `validity` bitmap as a `BooleanArray`
+    # of `length` rows (defaults to `values.length`).
     def initialize(
       @values : ValidityBitmap,
       @validity : ValidityBitmap? = nil,
-      @length : Int32 = @values.length,
+      length : Int32? = nil,
     )
+      @length = length || @values.length
       raise ArgumentError.new("Negative BooleanArray length: #{@length}") if @length < 0
       if @values.length < @length
         raise ArgumentError.new("BooleanArray values bitmap length #{@values.length} < length #{@length}")
@@ -140,9 +142,14 @@ module Arrow
           end
         end
         total
-      else
+      elsif @values.length == @length
         @values.valid_count
+      else
+        # The values bitmap may be longer than the array: count only our rows.
+        ValidityBitmap.new(@values.buffer, @values.bit_offset, @length).valid_count
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     def to_a : Array(Bool?)
@@ -219,7 +226,7 @@ module Arrow
         buf = AlignedBuffer.allocate(words * 8_i64, pool: @pool, zero: true)
         @values_buf = buf
         @values_ptr = buf.data_ptr
-        @capacity_bits = words * 64_i64
+        @capacity_bits = Math.min(words * 64_i64, Int32::MAX.to_i64)
       end
     end
 
@@ -228,10 +235,11 @@ module Arrow
     def append(value : Bool) : Nil
       len = @length
       grow_values(len.to_i64 + 1_i64) if len.to_i64 >= @capacity_bits
-      @values_ptr[len >> 3] |= ((value ? 1_u8 : 0_u8) << (len & 7))
+      # The bitmap first: if growing it fails, the value bit must stay clear for a retry.
       if v = @validity
         v.append(true)
       end
+      @values_ptr[len >> 3] |= ((value ? 1_u8 : 0_u8) << (len & 7))
       @length = len &+ 1
     end
 
@@ -309,6 +317,9 @@ module Arrow
 
     @[NoInline]
     private def grow_values(needed_bits : Int64) : Nil
+      if needed_bits > Int32::MAX
+        raise OverflowError.new("BooleanArrayBuilder length #{needed_bits} exceeds Int32::MAX")
+      end
       new_bits = Math.max(Math.max(@capacity_bits * 2_i64, needed_bits), 64_i64)
       new_words = (new_bits + 63_i64) >> 6
       new_buf = AlignedBuffer.allocate(new_words * 8_i64, pool: @pool, zero: true)
@@ -322,7 +333,7 @@ module Arrow
       end
       @values_buf = new_buf
       @values_ptr = new_ptr
-      @capacity_bits = new_words * 64_i64
+      @capacity_bits = Math.min(new_words * 64_i64, Int32::MAX.to_i64)
     end
   end
 end

@@ -90,17 +90,14 @@ module Arrow
     end
 
     @[AlwaysInline]
-    private def hash_string_view(v_ptr : Pointer(StringView), data_bufs_ptr : Pointer(AlignedBuffer)) : UInt64
-      slen = v_ptr.value.length
-      if slen <= StringView::INLINE_MAX_LEN
-        w0 = v_ptr.as(Pointer(UInt64))[0]
-        w1 = v_ptr.as(Pointer(UInt64))[1]
-        hh = (w0 ^ (w1 &* 0x9e3779b97f4a7c15_u64)) &* 0xbf58476d1ce4e5b9_u64
-        h = hh ^ (hh >> 31)
-        h == 0_u64 ? 1_u64 : h
+    private def hash_string_view(v_ptr : Pointer(StringView), data_bufs : Array(AlignedBuffer)) : UInt64
+      if v_ptr.value.length.to_u32! <= StringView::INLINE_MAX_LEN
+        words = v_ptr.as(Pointer(UInt64))
+        BytesUtil.fast_hash_words(words[0], words[1])
       else
-        sptr = data_bufs_ptr[v_ptr.value.buffer_index].data_ptr + v_ptr.value.buffer_offset
-        BytesUtil.fast_hash_bytes(sptr, slen)
+        # Checks the view, so that later uses of it need not.
+        bytes = StringView.bytes_at(v_ptr, data_bufs)
+        BytesUtil.fast_hash_bytes(bytes.to_unsafe, bytes.size)
       end
     end
 
@@ -122,6 +119,8 @@ module Arrow
         v.to_u64
       {% elsif T == UInt64 %}
         v
+      {% elsif T == Float16 %}
+        v.bits.to_u64
       {% elsif T == Float32 %}
         v.unsafe_as(UInt32).to_u64
       {% elsif T == Float64 %}
@@ -129,6 +128,15 @@ module Arrow
       {% else %}
         {% raise "Unsupported primitive dictionary key type: #{T}" %}
       {% end %}
+    end
+
+    # Distinct fraction of a probe sample above which the whole column is judged too
+    # high-cardinality. `n` draws from `m` equally likely values contain about
+    # `n * n / 2m` repeats, so a column right at the allowed `m = max_unique` still
+    # shows a distinct fraction of `1 - n / 2m`; half that many repeats is the cutoff.
+    private def probe_distinct_ratio(len : Int32, sample_n : Int32, max_unique : Int32, max_unique_ratio : Float64) : Float64
+      return max_unique_ratio if sample_n == len
+      Math.max(Math.max(max_unique_ratio, 0.85), 1.0 - sample_n / (4.0 * max_unique))
     end
 
     private def high_cardinality_utf8_probe?(
@@ -143,7 +151,7 @@ module Arrow
       probe_slots = StaticArray(UInt64, 1024).new(0_u64)
       pptr = probe_slots.to_unsafe
       views_ptr = col.views_ptr
-      data_bufs_ptr = col.data_buffers.to_unsafe
+      data_bufs = col.data_buffers
       validity = col.null_count > 0 ? col.validity : nil
 
       sample_n = Math.min(len, 512)
@@ -157,7 +165,8 @@ module Arrow
         if validity.nil? || validity.valid?(idx)
           sampled &+= 1
           v_ptr = views_ptr + idx
-          h = hash_string_view(v_ptr, data_bufs_ptr)
+          h = hash_string_view(v_ptr, data_bufs)
+          h = 1_u64 if h == 0_u64 # zero marks an empty probe slot
           slot = (h & 1023_u64).to_i32
           loop do
             cur = pptr[slot]
@@ -177,8 +186,9 @@ module Arrow
       end
 
       return false if max_unique_ratio >= 1.0
-      probe_ratio = step == 1 ? max_unique_ratio : Math.max(max_unique_ratio, 0.85)
-      sampled >= 64 && distinct.to_f64 > sampled.to_f64 * probe_ratio
+      sampled >= 64 && distinct.to_f64 > sampled.to_f64 * probe_distinct_ratio(len, sample_n, effective_max_unique, max_unique_ratio)
+    ensure
+      Arrow.keep_alive(col)
     end
 
     private def high_cardinality_prim_probe?(
@@ -224,8 +234,9 @@ module Arrow
       end
 
       return false if max_unique_ratio >= 1.0
-      probe_ratio = step == 1 ? max_unique_ratio : Math.max(max_unique_ratio, 0.85)
-      sampled >= 64 && distinct.to_f64 > sampled.to_f64 * probe_ratio
+      sampled >= 64 && distinct.to_f64 > sampled.to_f64 * probe_distinct_ratio(len, sample_n, effective_max_unique, max_unique_ratio)
+    ensure
+      Arrow.keep_alive(col)
     end
 
     # Attempts off-GC dictionary encoding of `col : Utf8ViewArray`.
@@ -253,7 +264,7 @@ module Arrow
       return nil if high_cardinality_utf8_probe?(col, effective_max_unique, max_unique_ratio, max_dict_bytes)
 
       init_log2 = next_pow2_log2(Math.min(effective_max_unique.to_i64 * 2_i64, 256_i64).to_i32)
-      cap = 1 << init_log2
+      cap = 1_i64 << init_log2
       mask = cap - 1
       grow_at = (cap * 7) // 10
       uviews_cap = Math.max(16, Math.min(effective_max_unique, 256))
@@ -277,7 +288,8 @@ module Arrow
         uviews_ptr = uviews_buf.not_nil!.as_ptr(StringView)
 
         views_ptr = col.views_ptr
-        data_bufs_ptr = col.data_buffers.to_unsafe
+        data_bufs = col.data_buffers
+        data_bufs_ptr = data_bufs.to_unsafe
         validity = has_nulls ? col.validity : nil
         v_aligned = !validity.nil? && (validity.bit_offset & 7) == 0
         v_bytes = v_aligned ? (validity.not_nil!.buffer.data_ptr + (validity.not_nil!.bit_offset >> 3)) : Pointer(UInt8).null
@@ -299,9 +311,9 @@ module Arrow
 
           v_ptr = views_ptr + i
           slen = v_ptr.value.length
-          h = hash_string_view(v_ptr, data_bufs_ptr)
+          h = hash_string_view(v_ptr, data_bufs)
 
-          slot = (h & mask.to_u64).to_i32
+          slot = (h & mask.to_u64).to_i64!
           code = 0_u32
           loop do
             entry = slots_ptr[slot]
@@ -317,11 +329,11 @@ module Arrow
                 new_mask = new_cap - 1
                 new_slots_buf = AlignedBuffer.allocate(new_cap.to_i64 * sizeof(DictUtf8Slot).to_i64, pool: pool, zero: true)
                 new_slots_ptr = new_slots_buf.as_ptr(DictUtf8Slot)
-                old_i = 0
+                old_i = 0_i64
                 while old_i < cap
                   oe = slots_ptr[old_i]
                   if oe.code_plus_1 != 0_u32
-                    ns = (oe.hash & new_mask.to_u64).to_i32
+                    ns = (oe.hash & new_mask.to_u64).to_i64!
                     while new_slots_ptr[ns].code_plus_1 != 0_u32
                       ns = (ns + 1) & new_mask
                     end
@@ -336,7 +348,7 @@ module Arrow
                 mask = new_mask
                 grow_at = (cap * 7) // 10
 
-                slot = (h & mask.to_u64).to_i32
+                slot = (h & mask.to_u64).to_i64!
                 while slots_ptr[slot].code_plus_1 != 0_u32
                   slot = (slot + 1) & mask
                 end
@@ -434,9 +446,12 @@ module Arrow
         uviews_buf.try(&.release)
         codes_buf.try(&.release)
       end
+    ensure
+      Arrow.keep_alive(col, slots_buf, uviews_buf, codes_buf)
     end
 
-    # Attempts off-GC dictionary encoding of any `PrimitiveArray(T)` (integers and floats).
+    # Attempts off-GC dictionary encoding of any `PrimitiveArray(T)` whose elements
+    # are at most eight bytes wide (integers and floats, under any logical type).
     # Uses bitwise `UInt64` keys so `-0.0` and `+0.0` remain distinct and `NaN` bit patterns
     # deduplicate cleanly without violating floating-point equality semantics.
     # Returns `nil` (with zero `MemoryPool` leaks) if `col` is empty, all-null, or exceeds
@@ -462,7 +477,7 @@ module Arrow
       return nil if high_cardinality_prim_probe?(col, effective_max_unique, max_unique_ratio)
 
       log2_cap = next_pow2_log2(Math.min(effective_max_unique.to_i64 * 2_i64, 256_i64).to_i32)
-      cap = 1 << log2_cap
+      cap = 1_i64 << log2_cap
       mask = cap - 1
       shift = 64 - log2_cap
       grow_at = (cap * 7) // 10
@@ -507,7 +522,7 @@ module Arrow
 
           v = ptr[i]
           k = prim_key_bits(v)
-          slot = ((k &* FIB_HASH_MULT) >> shift).to_i32
+          slot = ((k &* FIB_HASH_MULT) >> shift).to_i64!
           code = 0_u32
 
           loop do
@@ -521,16 +536,16 @@ module Arrow
 
               if unique_count >= grow_at
                 new_log2 = log2_cap + 1
-                new_cap = 1 << new_log2
+                new_cap = 1_i64 << new_log2
                 new_mask = new_cap - 1
                 new_shift = 64 - new_log2
                 new_slots_buf = AlignedBuffer.allocate(new_cap.to_i64 * sizeof(DictPrimSlot).to_i64, pool: pool, zero: true)
                 new_slots_ptr = new_slots_buf.as_ptr(DictPrimSlot)
-                old_i = 0
+                old_i = 0_i64
                 while old_i < cap
                   oe = slots_ptr[old_i]
                   if oe.code_plus_1 != 0_u32
-                    ns = ((oe.key &* FIB_HASH_MULT) >> new_shift).to_i32
+                    ns = ((oe.key &* FIB_HASH_MULT) >> new_shift).to_i64!
                     while new_slots_ptr[ns].code_plus_1 != 0_u32
                       ns = (ns + 1) & new_mask
                     end
@@ -547,7 +562,7 @@ module Arrow
                 shift = new_shift
                 grow_at = (cap * 7) // 10
 
-                slot = ((k &* FIB_HASH_MULT) >> shift).to_i32
+                slot = ((k &* FIB_HASH_MULT) >> shift).to_i64!
                 while slots_ptr[slot].code_plus_1 != 0_u32
                   slot = (slot + 1) & mask
                 end
@@ -621,6 +636,8 @@ module Arrow
         slots_buf.try(&.release)
         codes_buf.try(&.release)
       end
+    ensure
+      Arrow.keep_alive(col, slots_buf, vals_buf, codes_buf)
     end
   end
 end

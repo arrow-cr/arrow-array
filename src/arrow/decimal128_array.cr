@@ -1,4 +1,5 @@
 require "./array"
+require "./decimal"
 
 module Arrow
   # Arrow-compatible fixed-width 16-byte `Decimal128(precision, scale)` array
@@ -39,254 +40,23 @@ module Arrow
       @data_type.decimal_precision
     end
 
-    # Returns the decimal scale (`-38..precision`) of this array.
+    # Returns the decimal scale of this array (negative or above the precision is possible).
     def scale : Int8
       @data_type.decimal_scale
     end
 
     # Formats a raw `Int128` unscaled value with the given decimal `scale`.
     # Uses a stack-allocated digit buffer for a single String heap allocation.
+    # Same as `Decimal.format`.
     def self.format_i128(val : Int128, scale : Int) : String
-      neg = val < 0
-      abs_u = neg ? (0_u128 &- val.to_u128!) : val.to_u128!
-
-      # Max UInt128 decimal length is 39 digits.
-      buf = uninitialized UInt8[40]
-      pos = 40
-      if abs_u == 0_u128
-        pos -= 1
-        buf[pos] = '0'.ord.to_u8
-      else
-        u = abs_u
-        while u > 0_u128
-          pos -= 1
-          buf[pos] = ('0'.ord + (u % 10_u128).to_i32).to_u8
-          u //= 10_u128
-        end
-      end
-      num_digits = 40 - pos
-      digits_ptr = buf.to_unsafe + pos
-
-      sc = scale.to_i32
-      if sc == 0
-        out_len = num_digits + (neg ? 1 : 0)
-        String.new(out_len) do |dst|
-          p = dst
-          if neg
-            p.value = '-'.ord.to_u8
-            p += 1
-          end
-          p.copy_from(digits_ptr, num_digits)
-          {out_len, out_len}
-        end
-      elsif sc > 0
-        if num_digits <= sc
-          leading_zeros = sc - num_digits
-          out_len = (neg ? 1 : 0) + 2 + sc
-          String.new(out_len) do |dst|
-            p = dst
-            if neg
-              p.value = '-'.ord.to_u8
-              p += 1
-            end
-            p[0] = '0'.ord.to_u8
-            p[1] = '.'.ord.to_u8
-            p += 2
-            leading_zeros.times do |i|
-              p[i] = '0'.ord.to_u8
-            end
-            p += leading_zeros
-            p.copy_from(digits_ptr, num_digits)
-            {out_len, out_len}
-          end
-        else
-          split = num_digits - sc
-          out_len = (neg ? 1 : 0) + num_digits + 1
-          String.new(out_len) do |dst|
-            p = dst
-            if neg
-              p.value = '-'.ord.to_u8
-              p += 1
-            end
-            p.copy_from(digits_ptr, split)
-            p += split
-            p.value = '.'.ord.to_u8
-            p += 1
-            p.copy_from(digits_ptr + split, sc)
-            {out_len, out_len}
-          end
-        end
-      else
-        return "0" if abs_u == 0_u128
-        trailing_zeros = -sc
-        out_len = (neg ? 1 : 0) + num_digits + trailing_zeros
-        String.new(out_len) do |dst|
-          p = dst
-          if neg
-            p.value = '-'.ord.to_u8
-            p += 1
-          end
-          p.copy_from(digits_ptr, num_digits)
-          p += num_digits
-          trailing_zeros.times do |i|
-            p[i] = '0'.ord.to_u8
-          end
-          {out_len, out_len}
-        end
-      end
+      Decimal.format(val, scale)
     end
 
     # Parses a decimal string (e.g. `"-123.45"`, `"0.005"`, `"100"`) into an
     # unscaled `Int128` validated against `precision` (1..38) and `scale`.
-    # Performs zero heap allocations on valid inputs.
+    # Performs zero heap allocations on valid inputs. Same as `Decimal.parse`.
     def self.parse(str : String, precision : Int, scale : Int) : Int128
-      unless precision >= 1 && precision <= 38
-        raise ArgumentError.new("Decimal128 precision must be in 1..38, got #{precision}")
-      end
-      unless scale >= -38 && scale <= 38 && scale <= precision
-        raise ArgumentError.new("Decimal128 scale must be in -38..#{precision}, got #{scale}")
-      end
-
-      bytes = str.to_slice
-      start_i = 0
-      end_i = bytes.size
-      while start_i < end_i && ascii_whitespace?(bytes[start_i])
-        start_i += 1
-      end
-      while end_i > start_i && ascii_whitespace?(bytes[end_i - 1])
-        end_i -= 1
-      end
-      raise ArgumentError.new("Invalid decimal string: #{str.inspect}") if start_i >= end_i
-
-      neg = false
-      idx = start_i
-      first = bytes[idx]
-      if first == '-'.ord.to_u8
-        neg = true
-        idx += 1
-      elsif first == '+'.ord.to_u8
-        idx += 1
-      end
-      raise ArgumentError.new("Invalid decimal string: #{str.inspect}") if idx >= end_i
-
-      int_start = idx
-      int_end = idx
-      frac_start = end_i
-      frac_end = end_i
-      seen_dot = false
-      seen_digit = false
-
-      while idx < end_i
-        b = bytes[idx]
-        if b == '.'.ord.to_u8
-          raise ArgumentError.new("Invalid decimal string (multiple decimal points): #{str.inspect}") if seen_dot
-          seen_dot = true
-          int_end = idx
-          frac_start = idx + 1
-        elsif b >= '0'.ord.to_u8 && b <= '9'.ord.to_u8
-          seen_digit = true
-        else
-          raise ArgumentError.new("Invalid decimal string: #{str.inspect}")
-        end
-        idx += 1
-      end
-      int_end = end_i unless seen_dot
-      raise ArgumentError.new("Invalid decimal string: #{str.inspect}") unless seen_digit
-
-      sc = scale.to_i32
-      max_mag = POW10_U128[precision.to_i32]
-      max_div10 = (max_mag - 1_u128) // 10_u128
-      frac_len = frac_end - frac_start
-
-      mag = 0_u128
-      if sc >= 0
-        used_frac_end = frac_end
-        used_frac_len = frac_len
-        if frac_len > sc
-          fi = frac_start + sc
-          while fi < frac_end
-            if bytes[fi] != '0'.ord.to_u8
-              raise CastError.new("Decimal #{str.inspect} exceeds scale #{sc}")
-            end
-            fi += 1
-          end
-          used_frac_end = frac_start + sc
-          used_frac_len = sc
-        end
-
-        i = int_start
-        while i < int_end
-          d = (bytes[i] - '0'.ord.to_u8).to_u128
-          raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > max_div10
-          mag = mag * 10_u128 + d
-          i += 1
-        end
-        i = frac_start
-        while i < used_frac_end
-          d = (bytes[i] - '0'.ord.to_u8).to_u128
-          raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > max_div10
-          mag = mag * 10_u128 + d
-          i += 1
-        end
-        pad = sc - used_frac_len
-        pad.times do
-          raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > max_div10
-          mag = mag * 10_u128
-        end
-      else
-        # Negative scale: fractional part must be all zeros, and integer must be divisible by 10^(-sc)
-        fi = frac_start
-        while fi < frac_end
-          if bytes[fi] != '0'.ord.to_u8
-            raise CastError.new("Decimal #{str.inspect} has non-zero fractional digits for negative scale #{sc}")
-          end
-          fi += 1
-        end
-
-        neg_sc = -sc
-        nz = int_start
-        while nz < int_end && bytes[nz] == '0'.ord.to_u8
-          nz += 1
-        end
-        trimmed_len = int_end - nz
-        if trimmed_len == 0
-          mag = 0_u128
-        else
-          if trimmed_len <= neg_sc
-            raise CastError.new("Decimal #{str.inspect} is not divisible by 10^#{neg_sc}")
-          end
-          tz = int_end - neg_sc
-          while tz < int_end
-            if bytes[tz] != '0'.ord.to_u8
-              raise CastError.new("Decimal #{str.inspect} is not divisible by 10^#{neg_sc}")
-            end
-            tz += 1
-          end
-          keep_end = int_end - neg_sc
-          i = nz
-          while i < keep_end
-            d = (bytes[i] - '0'.ord.to_u8).to_u128
-            raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})") if mag > max_div10
-            mag = mag * 10_u128 + d
-            i += 1
-          end
-        end
-      end
-
-      if mag >= max_mag
-        raise CastError.new("Decimal #{str.inspect} overflows Decimal128(#{precision}, #{scale})")
-      end
-
-      if neg
-        (0_u128 &- mag).to_i128!
-      else
-        mag.to_i128!
-      end
-    end
-
-    @[AlwaysInline]
-    private def self.ascii_whitespace?(b : UInt8) : Bool
-      b == 0x20_u8 || (b >= 0x09_u8 && b <= 0x0D_u8)
+      Decimal.parse(Int128, str, precision, scale)
     end
 
     # Builds a non-null `Decimal128Array` from an enumerable of unscaled `Int128` values.
@@ -370,12 +140,14 @@ module Arrow
     end
 
     # Returns a raw typed pointer to the underlying `Int128` element buffer.
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def values_ptr : Pointer(Int128)
       @values.as_ptr(Int128)
     end
 
     # Returns a zero-copy `Slice(Int128)` view over all `length` unscaled values.
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def to_slice : Slice(Int128)
       @values.as_slice(Int128, @length)
@@ -420,6 +192,8 @@ module Arrow
       else
         Array(Int128?).new(@length) { |i| ptr[i] }
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     def slice(offset : Int32, len : Int32) : Decimal128Array
@@ -497,8 +271,10 @@ module Arrow
     # Appends a non-null unscaled `Int128` value.
     @[AlwaysInline]
     def append(value : Int128) : Nil
-      @values.append(value)
+      # Growing may raise: do that before changing anything, so a failed append can be retried.
+      @values.ensure_capacity(1)
       @validity.append(true)
+      @values.append(value)
       @length += 1
     end
 
@@ -510,8 +286,9 @@ module Arrow
     # Appends a null entry.
     @[AlwaysInline]
     def append_null : Nil
-      @values.append(0_i128)
+      @values.ensure_capacity(1)
       @validity.append(false)
+      @values.append(0_i128)
       @length += 1
     end
 

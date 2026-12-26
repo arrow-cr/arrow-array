@@ -17,19 +17,19 @@ module Arrow
     # Underlying length-1 `ColumnArray` holding the broadcast scalar value.
     getter value : ColumnArray
     getter length : Int32
+    # `nil` if the value is non-null, otherwise an all-null bitmap that is shared process-wide
+    # and costs no pool memory (see `ValidityBitmap.all_null`).
+    getter validity : ValidityBitmap?
 
     # Creates a `ConstantArray` broadcasting the single element of `value` across `length` logical rows.
     def initialize(@value : ColumnArray, @length : Int32)
       raise ArgumentError.new("ConstantArray requires a length-1 value array, got #{@value.length}") unless @value.length == 1
       raise ArgumentError.new("Negative ConstantArray length: #{@length}") if @length < 0
+      @validity = ValidityBitmap.all_null(@length) if @length > 0 && @value.null?(0)
     end
 
     def data_type : DataType
       @value.data_type
-    end
-
-    def validity : ValidityBitmap?
-      nil
     end
 
     def null_count : Int32
@@ -59,6 +59,7 @@ module Arrow
 
     def release : Nil
       @value.release
+      @validity.try(&.release)
     end
   end
 end

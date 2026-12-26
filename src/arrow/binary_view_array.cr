@@ -85,29 +85,19 @@ module Arrow
     end
 
     # Returns a raw typed pointer to the 16-byte `StringView` slot buffer.
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def views_ptr : Pointer(StringView)
       @views.as_ptr(StringView)
     end
 
     # Zero-copy `Bytes` view into the underlying inline or out-of-line bytes.
-    # Caller must ensure `index` is valid and `self` stays live.
+    # Caller must ensure `index` is valid and `self` stays live. Raises
+    # `IndexOutOfBoundsError` for a view that points outside its data buffer.
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def raw_bytes(index : Int32) : Bytes
-      v_ptr = views_ptr + index
-      len = v_ptr.value.length
-      if len <= StringView::INLINE_MAX_LEN
-        Bytes.new(v_ptr.as(Pointer(UInt8)) + 4, len)
-      else
-        buf_idx = v_ptr.value.buffer_index
-        if buf_idx < 0 || buf_idx >= @data_buffers.size
-          raise IndexOutOfBoundsError.new(
-            "StringView buffer_index #{buf_idx} out of bounds for #{@data_buffers.size} data buffers"
-          )
-        end
-        buf = @data_buffers.to_unsafe[buf_idx]
-        Bytes.new(buf.data_ptr + v_ptr.value.buffer_offset, len)
-      end
+      StringView.bytes_at(views_ptr + index, @data_buffers)
     end
 
     # Fast zero-allocation equality check between index `i` and a target byte slice.
@@ -115,29 +105,7 @@ module Arrow
     # has not been pre-checked.
     @[AlwaysInline]
     def raw_equals_bytes?(index : Int32, target : Bytes) : Bool
-      v_ptr = views_ptr + index
-      len = v_ptr.value.length
-      return false unless len == target.size
-      return true if len == 0
-
-      if len <= StringView::INLINE_MAX_LEN
-        src = v_ptr.as(Pointer(UInt8)) + 4
-        AlignedLibC.memcmp(src.as(Void*), target.to_unsafe.as(Void*), len.to_u64) == 0
-      else
-        target_prefix = 0_u32
-        Intrinsics.memcpy(pointerof(target_prefix).as(Void*), target.to_unsafe.as(Void*), 4_u64, false)
-        return false unless v_ptr.value.prefix == target_prefix
-
-        buf_idx = v_ptr.value.buffer_index
-        if buf_idx < 0 || buf_idx >= @data_buffers.size
-          raise IndexOutOfBoundsError.new(
-            "StringView buffer_index #{buf_idx} out of bounds for #{@data_buffers.size} data buffers"
-          )
-        end
-        buf = @data_buffers.to_unsafe[buf_idx]
-        src = buf.data_ptr + v_ptr.value.buffer_offset + 4
-        AlignedLibC.memcmp(src.as(Void*), (target.to_unsafe + 4).as(Void*), (len - 4).to_u64) == 0
-      end
+      StringView.equals_bytes?(views_ptr + index, @data_buffers, target)
     end
 
     # Null-safe zero-allocation equality check between index `i` and a target byte slice.
@@ -154,45 +122,18 @@ module Arrow
     def unsafe_fetch(index : Int) : Bytes?
       i = index.to_i32!
       null?(i) ? nil : raw_bytes(i).dup
+    ensure
+      Arrow.keep_alive(self)
     end
 
     def to_a : Array(Bytes?)
-      base_ptr = views_ptr
-      bufs_ptr = @data_buffers.to_unsafe
-      bufs_size = @data_buffers.size
       if v = @validity
-        Array(Bytes?).new(@length) do |i|
-          if v.valid?(i)
-            vp = base_ptr + i
-            len = vp.value.length
-            if len <= StringView::INLINE_MAX_LEN
-              Bytes.new(vp.as(Pointer(UInt8)) + 4, len).dup
-            else
-              buf_idx = vp.value.buffer_index
-              if buf_idx < 0 || buf_idx >= bufs_size
-                raise IndexOutOfBoundsError.new("StringView buffer_index #{buf_idx} out of bounds for #{bufs_size} data buffers")
-              end
-              Bytes.new(bufs_ptr[buf_idx].data_ptr + vp.value.buffer_offset, len).dup
-            end
-          else
-            nil
-          end
-        end
+        Array(Bytes?).new(@length) { |i| v.valid?(i) ? raw_bytes(i).dup : nil }
       else
-        Array(Bytes?).new(@length) do |i|
-          vp = base_ptr + i
-          len = vp.value.length
-          if len <= StringView::INLINE_MAX_LEN
-            Bytes.new(vp.as(Pointer(UInt8)) + 4, len).dup
-          else
-            buf_idx = vp.value.buffer_index
-            if buf_idx < 0 || buf_idx >= bufs_size
-              raise IndexOutOfBoundsError.new("StringView buffer_index #{buf_idx} out of bounds for #{bufs_size} data buffers")
-            end
-            Bytes.new(bufs_ptr[buf_idx].data_ptr + vp.value.buffer_offset, len).dup
-          end
-        end
+        Array(Bytes?).new(@length) { |i| raw_bytes(i).dup }
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     def slice(offset : Int32, len : Int32) : BinaryViewArray
@@ -239,138 +180,75 @@ module Arrow
   end
 
   # Streaming builder for `BinaryViewArray`.
-  # Packs out-of-line binary payloads (> 12 bytes) into 64 KiB off-GC data blocks.
+  # Packs out-of-line binary payloads (> 12 bytes) into growing off-GC data blocks,
+  # exactly like `Utf8ViewArrayBuilder`: the two layouts differ only in their type.
   class BinaryViewArrayBuilder
-    # Default byte capacity (64 KiB) for each out-of-line payload block.
-    DEFAULT_BLOCK_SIZE = 64 * 1024
+    # Byte capacity (64 KiB) of the first out-of-line payload block.
+    DEFAULT_BLOCK_SIZE = Utf8ViewArrayBuilder::DEFAULT_BLOCK_SIZE
+    # Byte capacity (16 MiB) at which blocks stop growing.
+    MAX_BLOCK_SIZE = Utf8ViewArrayBuilder::MAX_BLOCK_SIZE
 
-    # Number of binary elements currently appended.
-    getter length : Int32 = 0
-    # Backing `MemoryPool` used for allocations.
-    getter pool : MemoryPool
-
-    @views : TypedBufferBuilder(StringView)
-    @validity : ValidityBitmapBuilder
-    @completed_blocks : Array(AlignedBuffer)
-    @current_block : BufferBuilder?
-    @block_size : Int32
+    @views : Utf8ViewArrayBuilder
 
     # Creates a new `BinaryViewArrayBuilder` pre-allocating `initial_capacity` view slots.
+    # An explicit `block_size` applies to every block.
     def initialize(
       initial_capacity : Int32 = 64,
-      @pool : MemoryPool = MemoryPool.default,
-      @block_size : Int32 = DEFAULT_BLOCK_SIZE,
+      pool : MemoryPool = MemoryPool.default,
+      block_size : Int32? = nil,
     )
-      @views = TypedBufferBuilder(StringView).new(initial_capacity, pool: @pool)
-      @validity = ValidityBitmapBuilder.new(initial_capacity, pool: @pool)
-      @completed_blocks = [] of AlignedBuffer
-      @current_block = nil
+      @views = Utf8ViewArrayBuilder.new(initial_capacity, pool, block_size)
+    end
+
+    # Number of binary elements currently appended.
+    def length : Int32
+      @views.length
+    end
+
+    # Backing `MemoryPool` used for allocations.
+    def pool : MemoryPool
+      @views.pool
     end
 
     # Appends a non-null `Bytes` payload.
     @[AlwaysInline]
     def append(value : Bytes) : Nil
-      append_bytes(value)
+      @views.append_bytes(value)
     end
 
     # Appends raw `bytes`, storing payloads <= 12 bytes inline and larger ones in data blocks.
+    @[AlwaysInline]
     def append_bytes(bytes : Bytes) : Nil
-      len = bytes.size
-      if len <= StringView::INLINE_MAX_LEN
-        view = StringView.make_inline(bytes.to_unsafe, len)
-        @views.append(view)
-      else
-        block = ensure_block(len)
-        offset = block.byte_length.to_i32
-        buf_idx = @completed_blocks.size
-        block.append(bytes)
-        view = StringView.make_outline(bytes.to_unsafe, len, buf_idx, offset)
-        @views.append(view)
-      end
-      @validity.append(true)
-      @length += 1
+      @views.append_bytes(bytes)
+    end
+
+    # Appends a value of exact byte length `len` by yielding a writable destination pointer.
+    @[AlwaysInline]
+    def append_with_bytes(len : Int32, & : Pointer(UInt8) ->) : Nil
+      @views.append_with_bytes(len) { |target| yield target }
     end
 
     # Appends a null entry.
     @[AlwaysInline]
     def append_null : Nil
-      @views.append(StringView.new)
-      @validity.append(false)
-      @length += 1
+      @views.append_null
     end
 
     # Appends `value` if non-nil, or a null entry otherwise.
     @[AlwaysInline]
     def append_nullable(value : Bytes?) : Nil
-      if value.nil?
-        append_null
-      else
-        append(value)
-      end
+      value ? append(value) : append_null
     end
 
     # Finalizes the builder, transferring buffer ownership to a new `BinaryViewArray`.
     def finish : BinaryViewArray
-      if cur = @current_block
-        blen = cur.byte_length.to_i32
-        buf = cur.finish
-        @current_block = nil
-        if blen == 0
-          buf.release
-        elsif buf.allocation.capacity - blen >= 4096
-          tight = begin
-            AlignedBuffer.allocate(blen, pool: @pool, zero: false)
-          rescue ex
-            buf.release
-            raise ex
-          end
-          tight.data_ptr.copy_from(buf.data_ptr, blen)
-          buf.release
-          @completed_blocks << tight
-        else
-          @completed_blocks << buf
-        end
-      end
-      len = @length
-      blocks = @completed_blocks
-      @completed_blocks = [] of AlignedBuffer
-      @length = 0
-      views_buf = @views.finish
-      valid : ValidityBitmap? = nil
-      begin
-        valid = @validity.finish
-        BinaryViewArray.new(views_buf, blocks, len, valid)
-      rescue ex
-        valid.try(&.release)
-        views_buf.release
-        blocks.each(&.release)
-        raise ex
-      end
+      array = @views.finish
+      BinaryViewArray.new(array.views, array.data_buffers, array.length, array.validity)
     end
 
-    # Releases all internal buffers and resets this builder to empty.
+    # Releases any unfinished buffers held by the builder.
     def release : Nil
       @views.release
-      @validity.release
-      @current_block.try(&.release)
-      @current_block = nil
-      @completed_blocks.each(&.release)
-      @completed_blocks.clear
-      @length = 0
-    end
-
-    private def ensure_block(needed : Int32) : BufferBuilder
-      if cur = @current_block
-        if cur.byte_length + needed <= @block_size || cur.byte_length == 0
-          return cur
-        end
-        @completed_blocks << cur.finish
-        @current_block = nil
-      end
-      cap = Math.max(@block_size, needed)
-      new_block = BufferBuilder.new(cap, pool: @pool)
-      @current_block = new_block
-      new_block
     end
   end
 end

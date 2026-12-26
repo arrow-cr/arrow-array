@@ -420,6 +420,8 @@ module Arrow
           Array(IntervalMonthDayNano?).new(@length) { |i| ptr[i] }
         end
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     def slice(offset : Int32, len : Int32) : IntervalArray
@@ -507,41 +509,42 @@ module Arrow
     # Appends a `YearMonth` month count (raises `TypeError` for other units).
     def append_year_month(months : Int32) : Nil
       raise TypeError.new("Expected Interval(YearMonth), got #{@data_type}") unless unit.year_month?
-      @ym_values.not_nil!.append(months)
-      @validity.append(true)
-      @length += 1
+      push(@ym_values, months, true)
     end
 
     # Appends an `IntervalDayTime` value (raises `TypeError` for other units).
     def append_day_time(value : IntervalDayTime) : Nil
       raise TypeError.new("Expected Interval(DayTime), got #{@data_type}") unless unit.day_time?
-      @dt_values.not_nil!.append(value)
-      @validity.append(true)
-      @length += 1
+      push(@dt_values, value, true)
     end
 
     # Appends a packed `Int64` `DayTime` payload (raises `TypeError` for other units).
     def append_day_time_i64(value : Int64) : Nil
       raise TypeError.new("Expected Interval(DayTime), got #{@data_type}") unless unit.day_time?
-      @dt_values.not_nil!.append(IntervalDayTime.from_i64(value))
-      @validity.append(true)
-      @length += 1
+      push(@dt_values, IntervalDayTime.from_i64(value), true)
     end
 
     # Appends an `IntervalMonthDayNano` value (raises `TypeError` for other units).
     def append_month_day_nano(value : IntervalMonthDayNano) : Nil
       raise TypeError.new("Expected Interval(MonthDayNano), got #{@data_type}") unless unit.month_day_nano?
-      @mdn_values.not_nil!.append(value)
-      @validity.append(true)
-      @length += 1
+      push(@mdn_values, value, true)
     end
 
     # Appends an `IntervalMonthDayNano`, converting it into this builder's target `#unit`.
+    # Raises `CastError` if a non-zero component has no equivalent in that unit
+    # (months in `DayTime`; days or nanoseconds in `YearMonth`). `DayTime` truncates
+    # nanoseconds to whole milliseconds.
     def append(value : IntervalMonthDayNano) : Nil
       case unit
       when .year_month?
+        if value.days != 0 || value.nanoseconds != 0
+          raise CastError.new("Interval #{value} has day/time components and cannot be stored as YearMonth")
+        end
         append_year_month(value.months)
       when .day_time?
+        if value.months != 0
+          raise CastError.new("Interval #{value} has months and cannot be stored as DayTime")
+        end
         # Fold whole days out of nanoseconds before narrowing remaining ms to Int32
         # so intervals >= 24.85 days never overflow Int32.
         total_ms = value.nanoseconds.tdiv(1_000_000_i64)
@@ -561,13 +564,21 @@ module Arrow
     def append_null : Nil
       case unit
       when .year_month?
-        @ym_values.not_nil!.append(0_i32)
+        push(@ym_values, 0_i32, false)
       when .day_time?
-        @dt_values.not_nil!.append(IntervalDayTime.zero)
+        push(@dt_values, IntervalDayTime.zero, false)
       when .month_day_nano?
-        @mdn_values.not_nil!.append(IntervalMonthDayNano.zero)
+        push(@mdn_values, IntervalMonthDayNano.zero, false)
       end
-      @validity.append(false)
+    end
+
+    # Growing may raise: that happens before anything changes, so a failed append can be retried.
+    @[AlwaysInline]
+    private def push(values : TypedBufferBuilder(T)?, value : T, valid : Bool) : Nil forall T
+      builder = values.not_nil!
+      builder.ensure_capacity(1)
+      @validity.append(valid)
+      builder.append(value)
       @length += 1
     end
 

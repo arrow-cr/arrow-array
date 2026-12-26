@@ -541,3 +541,31 @@ describe "Arrow Arrays & RecordBatch" do
     mdn1.clamp(mdn2..mdn3).should eq(mdn2)
   end
 end
+
+describe "Arrow::ColumnArray#ensure_readable" do
+  it "raises for an array of any type once it is released" do
+    with_checked_pool do |pool|
+      int = Arrow::DataType.int32
+      fields = [Arrow::Field.new("a", int)]
+      types = [
+        Arrow::DataType.boolean, int, Arrow::DataType.decimal128, Arrow::DataType.decimal256, Arrow::DataType.utf8, Arrow::DataType.binary_view,
+        Arrow::DataType.fixed_size_binary(3), Arrow::DataType.interval(Arrow::IntervalUnit::MonthDayNano), Arrow::DataType.list(int),
+        Arrow::DataType.list_view(int), Arrow::DataType.fixed_size_list(int, 2), Arrow::DataType.map(int, int), Arrow::DataType.struct_type(fields),
+        Arrow::DataType.dictionary(int, int), Arrow::DataType.run_end_encoded(int), Arrow::DataType.union(fields),
+      ]
+      types.each do |type|
+        array = Arrow.empty_array(type, pool)
+        array.ensure_readable
+        kept = array.retain
+        array.release
+        expect_raises(Arrow::ReleasedError) { array.ensure_readable }
+        kept.ensure_readable
+        kept.release
+      end
+      nulls = Arrow::NullColumnArray.new(2)
+      nulls.ensure_readable
+      nulls.release
+      expect_raises(Arrow::ReleasedError) { nulls.ensure_readable }
+    end
+  end
+end

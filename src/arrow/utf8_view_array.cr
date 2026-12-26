@@ -99,6 +99,90 @@ module Arrow
       make_outline_unchecked(ptr, len, buffer_index, offset)
     end
 
+    # Zero-copy payload of the view at `ptr`, checked to lie inside its data buffer.
+    @[AlwaysInline]
+    protected def self.bytes_at(ptr : Pointer(StringView), buffers : Array(AlignedBuffer)) : Bytes
+      len = ptr.value.length
+      # Compared unsigned, negative lengths and offsets are too big as well.
+      return Bytes.new(ptr.as(Pointer(UInt8)) + 4, len) if len.to_u32! <= INLINE_MAX_LEN
+      index = ptr.value.buffer_index
+      raise_out_of_bounds(ptr.value, buffers) if index.to_u32! >= buffers.size
+      buffer = buffers.to_unsafe[index]
+      offset = ptr.value.buffer_offset
+      if offset.to_u32!.to_i64! &+ len.to_u32!.to_i64! > buffer.byte_length || (offset | len) < 0
+        raise_out_of_bounds(ptr.value, buffers)
+      end
+      Bytes.new(buffer.data_ptr + offset, len)
+    end
+
+    # Whether the view at `ptr` holds exactly `target`. Compares the ends of the
+    # value first: long strings of one column usually share a prefix and differ
+    # near the end, which settles most rows without a `memcmp`.
+    @[AlwaysInline]
+    protected def self.equals_bytes?(ptr : Pointer(StringView), buffers : Array(AlignedBuffer), target : Bytes) : Bool
+      len = ptr.value.length
+      return false unless len == target.size
+      expected = target.to_unsafe
+      head = ptr.as(Pointer(UInt8)) + 4
+      if len > INLINE_MAX_LEN
+        return false unless word_at(UInt32, head) == word_at(UInt32, expected)
+        actual = bytes_at(ptr, buffers).to_unsafe
+        return false unless word_at(UInt64, actual + len - 8) == word_at(UInt64, expected + len - 8)
+        AlignedLibC.memcmp((actual + 4).as(Void*), (expected + 4).as(Void*), (len - 12).to_u64) == 0
+      elsif len >= 4
+        word_at(UInt32, head) == word_at(UInt32, expected) &&
+          word_at(UInt32, head + len - 4) == word_at(UInt32, expected + len - 4) &&
+          (len <= 8 || word_at(UInt32, head + 4) == word_at(UInt32, expected + 4))
+      else
+        i = 0
+        while i < len
+          return false unless head[i] == expected[i]
+          i &+= 1
+        end
+        true
+      end
+    end
+
+    @[AlwaysInline]
+    private def self.word_at(type : T.class, ptr : Pointer(UInt8)) : T forall T
+      word = T.zero
+      Intrinsics.memcpy(pointerof(word).as(Void*), ptr.as(Void*), sizeof(T).to_u64, false)
+      word
+    end
+
+    @[NoInline]
+    private def self.raise_out_of_bounds(view : StringView, buffers : Array(AlignedBuffer)) : NoReturn
+      index = view.buffer_index
+      unless 0 <= index < buffers.size
+        raise IndexOutOfBoundsError.new(
+          "StringView buffer_index #{index} out of bounds for #{buffers.size} data buffers"
+        )
+      end
+      raise IndexOutOfBoundsError.new(
+        "StringView of #{view.length} bytes at offset #{view.buffer_offset} " \
+        "out of bounds for data buffer of #{buffers[index].byte_length} bytes"
+      )
+    end
+
+    # Says what is wrong with the view at `ptr`, or returns `nil` if nothing is.
+    protected def self.problem(ptr : Pointer(StringView), buffers : Array(AlignedBuffer)) : String?
+      view = ptr.value
+      len = view.length
+      if 0 <= len <= INLINE_MAX_LEN
+        # Views are compared and hashed as whole words, so unused bytes must be zero.
+        payload = ptr.as(Pointer(UInt8)) + 4
+        (len...INLINE_MAX_LEN).each { |i| return "has non-zero padding" if payload[i] != 0 }
+        return nil
+      end
+      return "has negative length #{len}" if len < 0
+      return "refers to buffer #{view.buffer_index} of #{buffers.size}" unless 0 <= view.buffer_index < buffers.size
+      available = buffers[view.buffer_index].byte_length
+      if view.buffer_offset < 0 || view.buffer_offset.to_i64 + len > available
+        return "refers to #{len} bytes at #{view.buffer_offset} of a buffer with #{available}"
+      end
+      AlignedLibC.memcmp(ptr.as(Pointer(UInt8)) + 4, bytes_at(ptr, buffers), 4) == 0 ? nil : "has a prefix that differs from its data"
+    end
+
     # Builds an out-of-line `StringView` assuming caller already verified `len >= 4`.
     @[AlwaysInline]
     def self.make_outline_unchecked(ptr : Pointer(UInt8), len : Int32, buffer_index : Int32, offset : Int32) : StringView
@@ -191,29 +275,19 @@ module Arrow
     end
 
     # Returns a raw typed pointer to the 16-byte `StringView` slot buffer.
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def views_ptr : Pointer(StringView)
       @views.as_ptr(StringView)
     end
 
     # Zero-copy `Bytes` view into the underlying inline or out-of-line bytes.
-    # Caller must ensure `index` is valid and `self` stays live.
+    # Caller must ensure `index` is valid and `self` stays live. Raises
+    # `IndexOutOfBoundsError` for a view that points outside its data buffer.
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def raw_bytes(index : Int32) : Bytes
-      v_ptr = views_ptr + index
-      len = v_ptr.value.length
-      if len <= StringView::INLINE_MAX_LEN
-        Bytes.new(v_ptr.as(Pointer(UInt8)) + 4, len)
-      else
-        buf_idx = v_ptr.value.buffer_index
-        if buf_idx < 0 || buf_idx >= @data_buffers.size
-          raise IndexOutOfBoundsError.new(
-            "StringView buffer_index #{buf_idx} out of bounds for #{@data_buffers.size} data buffers"
-          )
-        end
-        buf = @data_buffers.to_unsafe[buf_idx]
-        Bytes.new(buf.data_ptr + v_ptr.value.buffer_offset, len)
-      end
+      StringView.bytes_at(views_ptr + index, @data_buffers)
     end
 
     # Fast zero-allocation equality check between index `i` and a target byte slice.
@@ -221,30 +295,7 @@ module Arrow
     # has not been pre-checked.
     @[AlwaysInline]
     def raw_equals_bytes?(index : Int32, target : Bytes) : Bool
-      v_ptr = views_ptr + index
-      len = v_ptr.value.length
-      return false unless len == target.size
-      return true if len == 0
-
-      if len <= StringView::INLINE_MAX_LEN
-        src = v_ptr.as(Pointer(UInt8)) + 4
-        AlignedLibC.memcmp(src.as(Void*), target.to_unsafe.as(Void*), len.to_u64) == 0
-      else
-        # Fast 4-byte prefix check before touching the out-of-line buffer
-        target_prefix = 0_u32
-        Intrinsics.memcpy(pointerof(target_prefix).as(Void*), target.to_unsafe.as(Void*), 4_u64, false)
-        return false unless v_ptr.value.prefix == target_prefix
-
-        buf_idx = v_ptr.value.buffer_index
-        if buf_idx < 0 || buf_idx >= @data_buffers.size
-          raise IndexOutOfBoundsError.new(
-            "StringView buffer_index #{buf_idx} out of bounds for #{@data_buffers.size} data buffers"
-          )
-        end
-        buf = @data_buffers.to_unsafe[buf_idx]
-        src = buf.data_ptr + v_ptr.value.buffer_offset + 4
-        AlignedLibC.memcmp(src.as(Void*), (target.to_unsafe + 4).as(Void*), (len - 4).to_u64) == 0
-      end
+      StringView.equals_bytes?(views_ptr + index, @data_buffers, target)
     end
 
     # Null-safe zero-allocation equality check between index `i` and a target byte slice.
@@ -261,45 +312,18 @@ module Arrow
     def unsafe_fetch(index : Int) : String?
       i = index.to_i32!
       null?(i) ? nil : String.new(raw_bytes(i))
+    ensure
+      Arrow.keep_alive(self)
     end
 
     def to_a : Array(String?)
-      base_ptr = views_ptr
-      bufs_ptr = @data_buffers.to_unsafe
-      bufs_size = @data_buffers.size
       if v = @validity
-        Array(String?).new(@length) do |i|
-          if v.valid?(i)
-            vp = base_ptr + i
-            len = vp.value.length
-            if len <= StringView::INLINE_MAX_LEN
-              String.new(Bytes.new(vp.as(Pointer(UInt8)) + 4, len))
-            else
-              buf_idx = vp.value.buffer_index
-              if buf_idx < 0 || buf_idx >= bufs_size
-                raise IndexOutOfBoundsError.new("StringView buffer_index #{buf_idx} out of bounds for #{bufs_size} data buffers")
-              end
-              String.new(Bytes.new(bufs_ptr[buf_idx].data_ptr + vp.value.buffer_offset, len))
-            end
-          else
-            nil
-          end
-        end
+        Array(String?).new(@length) { |i| v.valid?(i) ? String.new(raw_bytes(i)) : nil }
       else
-        Array(String?).new(@length) do |i|
-          vp = base_ptr + i
-          len = vp.value.length
-          if len <= StringView::INLINE_MAX_LEN
-            String.new(Bytes.new(vp.as(Pointer(UInt8)) + 4, len))
-          else
-            buf_idx = vp.value.buffer_index
-            if buf_idx < 0 || buf_idx >= bufs_size
-              raise IndexOutOfBoundsError.new("StringView buffer_index #{buf_idx} out of bounds for #{bufs_size} data buffers")
-            end
-            String.new(Bytes.new(bufs_ptr[buf_idx].data_ptr + vp.value.buffer_offset, len))
-          end
-        end
+        Array(String?).new(@length) { |i| String.new(raw_bytes(i)) }
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     def slice(offset : Int32, len : Int32) : Utf8ViewArray
@@ -346,7 +370,9 @@ module Arrow
   end
 
   # Streaming builder for `Utf8ViewArray`.
-  # Packs out-of-line string payloads (> 12 bytes) into 64 KiB off-GC data blocks.
+  # Packs out-of-line string payloads (> 12 bytes) into off-GC data blocks. Blocks
+  # start at `DEFAULT_BLOCK_SIZE` and double up to `MAX_BLOCK_SIZE`, so gigabytes of
+  # text end up in hundreds of buffers rather than tens of thousands.
   #
   # ```
   # pool = Arrow::MemoryPool.new
@@ -358,8 +384,11 @@ module Arrow
   # arr.release
   # ```
   class Utf8ViewArrayBuilder
-    # Default byte capacity (64 KiB) for each out-of-line UTF-8 payload block.
+    # Byte capacity (64 KiB) of the first out-of-line payload block.
     DEFAULT_BLOCK_SIZE = 64 * 1024
+    # Byte capacity (16 MiB) at which blocks stop growing. Only a single longer value
+    # gets a larger block.
+    MAX_BLOCK_SIZE = 16 * 1024 * 1024
 
     # Number of string elements currently appended.
     getter length : Int32 = 0
@@ -376,14 +405,18 @@ module Arrow
     @block_len : Int32 = 0
     @block_cap : Int32 = 0
     @block_size : Int32
+    @max_block_size : Int32
 
     # Creates a new `Utf8ViewArrayBuilder` pre-allocating `initial_capacity` view slots.
+    # An explicit `block_size` applies to every block.
     def initialize(
       initial_capacity : Int32 = 64,
       @pool : MemoryPool = MemoryPool.default,
-      @block_size : Int32 = DEFAULT_BLOCK_SIZE,
+      block_size : Int32? = nil,
     )
       raise ArgumentError.new("Negative Utf8ViewArrayBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
+      @block_size = block_size || DEFAULT_BLOCK_SIZE
+      @max_block_size = block_size || MAX_BLOCK_SIZE
       if initial_capacity > 0
         elem_size = sizeof(StringView).to_i64
         alloc = @pool.allocate_allocation(initial_capacity.to_i64 * elem_size, zero: false)
@@ -485,15 +518,15 @@ module Arrow
         if blen == 0
           cur_alloc.release
         elsif cur_alloc.capacity - blen >= 4096
-          tight = begin
-            AlignedBuffer.allocate(blen, pool: @pool, zero: false)
-          rescue ex
+          begin
+            tight = AlignedBuffer.allocate(blen, pool: @pool, zero: false)
+            tight.data_ptr.copy_from(cur_alloc.pointer, blen)
             cur_alloc.release
-            raise ex
+            @completed_blocks << tight
+          rescue MemoryLimitError
+            # Shrinking is only an optimization: keep the oversized block.
+            @completed_blocks << AlignedBuffer.new(unchecked_allocation: cur_alloc, byte_offset: 0_i64, byte_length: blen.to_i64)
           end
-          tight.data_ptr.copy_from(cur_alloc.pointer, blen)
-          cur_alloc.release
-          @completed_blocks << tight
         else
           @completed_blocks << AlignedBuffer.new(unchecked_allocation: cur_alloc, byte_offset: 0_i64, byte_length: blen.to_i64)
         end
@@ -606,6 +639,7 @@ module Arrow
       @block_ptr = alloc.pointer
       @block_len = 0
       @block_cap = Math.min(alloc.capacity, Int32::MAX.to_i64).to_i32
+      @block_size = Math.min(@block_size.to_i64 * 2, @max_block_size.to_i64).to_i32
     end
   end
 end

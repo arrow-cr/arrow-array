@@ -3,6 +3,7 @@ require "./primitive_array"
 require "./boolean_array"
 require "./utf8_view_array"
 require "./record_batch"
+require "./handles"
 
 module Arrow
   # Arrow-compatible variable-length list column (`List<T>`).
@@ -32,6 +33,8 @@ module Arrow
     getter length : Int32
 
     # Wraps `offsets`, child `values`, and optional `validity` into a `ListArray`.
+    # Raises `ValidationError` if the first or last offset is outside `values`; `#validate!`
+    # checks all of them.
     def initialize(
       @offsets : AlignedBuffer,
       @values : ColumnArray,
@@ -51,22 +54,50 @@ module Arrow
       if (v = @validity) && v.length != @length
         raise ArgumentError.new("ListArray validity length #{v.length} != length #{@length}")
       end
+      Offsets.check_ends(offsets_ptr, @length, @values.length, "ListArray")
       @data_type = data_type || DataType.list(@values.data_type)
     end
 
+    # Creates a `ListArray` from the `Int64` offsets of a `LargeList`, copying them to
+    # `Int32`: arrays never exceed `Int32::MAX` elements here, so no valid offset is lost and
+    # there is no separate large list type. `offset` is the first row in `offsets`, which must
+    # hold `offset + length + 1` of them.
+    #
+    # Takes ownership of all handles once it returns. Raises `ValidationError` for offsets
+    # outside `values` or in decreasing order.
+    def self.from_large_offsets(
+      offsets : AlignedBuffer,
+      values : ColumnArray,
+      length : Int32,
+      validity : ValidityBitmap? = nil,
+      offset : Int32 = 0,
+      data_type : DataType? = nil,
+      pool : MemoryPool = MemoryPool.default,
+    ) : ListArray
+      raise ArgumentError.new("Negative ListArray length #{length} or offset #{offset}") if length < 0 || offset < 0
+      result = Handles.collect do |handles|
+        narrow = handles.add(Offsets.narrow(offsets, offset.to_i64, length.to_i64 + 1, values.length, pool, "LargeList offset"))
+        Offsets.check_order(narrow.as_ptr(Int32), length, "LargeList")
+        new(narrow, values, length, validity, 0, data_type)
+      end
+      offsets.release
+      result
+    end
+
     # Pointer to logical offset 0 of this (possibly sliced) ListArray.
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def offsets_ptr : Pointer(Int32)
       @offsets.as_ptr(Int32) + @offset
     end
 
     # Returns the `{start_index, end_index}` range into `#values` for logical row `i`.
+    # Raises `ValidationError` if the offsets of an array that has not been validated do not fit.
     def value_range(i : Int32) : {Int32, Int32}
       if i < 0 || i >= @length
         raise IndexOutOfBoundsError.new("Index #{i} out of bounds for ListArray length #{@length}")
       end
-      ptr = offsets_ptr
-      {ptr[i], ptr[i + 1]}
+      Offsets.range(offsets_ptr, i, @values.length)
     end
 
     # Number of elements in list at row `i` (0 for null or empty list).
@@ -151,7 +182,7 @@ module Arrow
       list_builder = ListArrayBuilder.new(lists.size, pool: pool)
       val_builder : PrimitiveArrayBuilder(Int64)? = nil
       begin
-        val_builder = PrimitiveArrayBuilder(Int64).new(lists.size * 2, pool: pool)
+        val_builder = PrimitiveArrayBuilder(Int64).new(lists.size, pool: pool)
         lists.each do |sub|
           if sub.nil?
             list_builder.append_null
@@ -183,7 +214,7 @@ module Arrow
       list_builder = ListArrayBuilder.new(lists.size, pool: pool)
       val_builder : PrimitiveArrayBuilder(UInt64)? = nil
       begin
-        val_builder = PrimitiveArrayBuilder(UInt64).new(lists.size * 2, pool: pool)
+        val_builder = PrimitiveArrayBuilder(UInt64).new(lists.size, pool: pool)
         lists.each do |sub|
           if sub.nil?
             list_builder.append_null
@@ -215,7 +246,7 @@ module Arrow
       list_builder = ListArrayBuilder.new(lists.size, pool: pool)
       val_builder : PrimitiveArrayBuilder(Float64)? = nil
       begin
-        val_builder = PrimitiveArrayBuilder(Float64).new(lists.size * 2, pool: pool)
+        val_builder = PrimitiveArrayBuilder(Float64).new(lists.size, pool: pool)
         lists.each do |sub|
           if sub.nil?
             list_builder.append_null
@@ -246,7 +277,7 @@ module Arrow
       list_builder = ListArrayBuilder.new(lists.size, pool: pool)
       val_builder : Utf8ViewArrayBuilder? = nil
       begin
-        val_builder = Utf8ViewArrayBuilder.new(lists.size * 2, pool: pool)
+        val_builder = Utf8ViewArrayBuilder.new(lists.size, pool: pool)
         lists.each do |sub|
           if sub.nil?
             list_builder.append_null
@@ -307,11 +338,12 @@ module Arrow
       next_offset = @current_offset.to_i64 + element_count.to_i64
       raise OverflowError.new("ListArray offset #{next_offset} exceeds Int32::MAX") if next_offset > Int32::MAX
       off = next_offset.to_i32
-      @current_offset = off
       @off_ptr[len &+ 1] = off
       if v = @validity
         v.append(true)
       end
+      # Last, so that an append that ran out of memory can be retried.
+      @current_offset = off
       @length = len &+ 1
     end
 
@@ -660,6 +692,8 @@ module Arrow
     getter length : Int32
 
     # Wraps `offsets`, 2-field `entries` struct array, and optional `validity` into a `MapArray`.
+    # Raises `ValidationError` if the first or last offset is outside `entries`; `#validate!`
+    # checks all of them.
     def initialize(
       @offsets : AlignedBuffer,
       @entries : StructArray,
@@ -682,6 +716,7 @@ module Arrow
       if (v = @validity) && v.length != @length
         raise ArgumentError.new("MapArray validity length #{v.length} != length #{@length}")
       end
+      Offsets.check_ends(offsets_ptr, @length, @entries.length, "MapArray")
       @data_type = data_type || DataType.map(
         @entries.child(0).data_type,
         @entries.child(1).data_type,
@@ -691,6 +726,7 @@ module Arrow
     end
 
     # Pointer to logical offset 0 of this (possibly sliced) MapArray.
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def offsets_ptr : Pointer(Int32)
       @offsets.as_ptr(Int32) + @offset
@@ -707,12 +743,12 @@ module Arrow
     end
 
     # Returns the `{start_index, end_index}` range into `#entries` for logical row `i`.
+    # Raises `ValidationError` if the offsets of an array that has not been validated do not fit.
     def entry_range(i : Int32) : {Int32, Int32}
       if i < 0 || i >= @length
         raise IndexOutOfBoundsError.new("Index #{i} out of bounds for MapArray length #{@length}")
       end
-      ptr = offsets_ptr
-      {ptr[i], ptr[i + 1]}
+      Offsets.range(offsets_ptr, i, @entries.length)
     end
 
     # Alias for `#entry_range`.
@@ -836,9 +872,11 @@ module Arrow
       @offsets.append(0_i32) if @offsets.empty?
       next_offset = @current_offset.to_i64 + entry_count.to_i64
       raise OverflowError.new("MapArray offset #{next_offset} exceeds Int32::MAX") if next_offset > Int32::MAX
+      # Growing may raise: do that before changing anything, so a failed append can be retried.
+      @offsets.ensure_capacity(1)
+      @validity.append(true)
       @current_offset = next_offset.to_i32
       @offsets.append(@current_offset)
-      @validity.append(true)
       @length += 1
     end
 
@@ -846,8 +884,9 @@ module Arrow
     @[AlwaysInline]
     def append_null : Nil
       @offsets.append(0_i32) if @offsets.empty?
-      @offsets.append(@current_offset)
+      @offsets.ensure_capacity(1)
       @validity.append(false)
+      @offsets.append(@current_offset)
       @length += 1
     end
 
@@ -924,6 +963,7 @@ module Arrow
     getter validity : ValidityBitmap?
 
     # Creates a `DictionaryArray` from `keys`, dictionary `values`, and optional `validity`.
+    # Keys are not checked against the dictionary size here; `#validate!` does that.
     def initialize(
       @keys : Int32Array,
       @values : ColumnArray,
@@ -932,6 +972,9 @@ module Arrow
     )
       if (v = validity) && v.length != @keys.length
         raise ArgumentError.new("DictionaryArray validity length #{v.length} != keys length #{@keys.length}")
+      end
+      if @values.empty? && !@keys.empty? && validity.nil? && @keys.validity.nil?
+        raise ValidationError.new("DictionaryArray has #{@keys.length} keys but an empty dictionary")
       end
       @validity = if validity && (kv = @keys.validity)
                     combined = validity.bitwise_and(kv, @keys.values.pool)
@@ -989,6 +1032,8 @@ module Arrow
       end
       raise ArgumentError.new("Dictionary value at key #{k} is null") if dict.null?(k)
       String.new(dict.raw_bytes(k))
+    ensure
+      Arrow.keep_alive(self)
     end
 
     # Nullable string lookup at row `i` (returns `nil` for both key-level and value-level nulls).
@@ -1004,6 +1049,8 @@ module Arrow
       end
       return nil if dict.null?(k)
       String.new(dict.raw_bytes(k))
+    ensure
+      Arrow.keep_alive(self)
     end
 
     # Dictionary-encodes a `Utf8ViewArray` into a `DictionaryArray`.
@@ -1058,6 +1105,8 @@ module Arrow
         dict_builder.try(&.release)
         raise ex
       end
+    ensure
+      Arrow.keep_alive(keys_buf, utf8_array)
     end
 
     # Decodes this `DictionaryArray` back into a dense `Utf8ViewArray`.
@@ -1132,6 +1181,8 @@ module Arrow
         out_views.release
         raise ex
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     # Estimated uncompressed bytes / dictionary-encoded bytes ratio (> 1.0 indicates savings).
@@ -1173,6 +1224,8 @@ module Arrow
         encoded = n.to_f64 * sizeof(Int32) + vals.length.to_f64 * elem_bytes
         encoded > 0.0 ? uncompressed / encoded : 1.0
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     def slice(offset : Int32, len : Int32) : DictionaryArray

@@ -110,7 +110,7 @@ module Arrow
               bit_off = base.to_i64
               word = ValidityBitmap.read_word_at(val_ptr, val_len, val_off + bit_off) &
                      ValidityBitmap.read_word_at(valid_ptr, valid_len, valid_off + bit_off)
-              if base + 64 > len
+              if len - base < 64
                 word &= (1_u64 << (len - base)) - 1_u64
               end
               while word != 0_u64
@@ -149,7 +149,7 @@ module Arrow
             words.times do |w|
               base = w << 6
               word = ValidityBitmap.read_word_at(val_ptr, val_len, val_off + base.to_i64)
-              if base + 64 > len
+              if len - base < 64
                 word &= (1_u64 << (len - base)) - 1_u64
               end
               while word != 0_u64
@@ -164,6 +164,8 @@ module Arrow
       end
 
       SelectionVector.new(buf, count)
+    ensure
+      Arrow.keep_alive(mask)
     end
 
     # Wraps an off-GC `indices` buffer containing `length` `UInt32` row indices.
@@ -178,12 +180,14 @@ module Arrow
     end
 
     # Raw pointer to the contiguous `UInt32` index buffer.
+    # Does not keep the vector alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def indices_ptr : Pointer(UInt32)
       @indices.as_ptr(UInt32)
     end
 
     # Zero-copy `Slice(UInt32)` view over the active row indices.
+    # Does not keep the vector alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def to_slice : Slice(UInt32)
       @indices.as_slice(UInt32, @length)
@@ -204,6 +208,21 @@ module Arrow
     def selectivity(physical_rows : Int32) : Float64
       return 1.0 if physical_rows == 0
       @length.to_f64 / physical_rows.to_f64
+    end
+
+    # Returns an index that is not below `row_count`, or `nil` if all of them are.
+    def first_outside(row_count : Int32) : UInt32?
+      ptr = indices_ptr
+      highest = 0_u32
+      i = 0
+      while i < @length
+        index = ptr[i]
+        highest = index if index > highest
+        i &+= 1
+      end
+      @length > 0 && highest >= row_count ? highest : nil
+    ensure
+      Arrow.keep_alive(self)
     end
 
     # Composes a downstream selection `inner` (indexing into `self`) onto `self`.
@@ -227,6 +246,8 @@ module Arrow
       end
 
       SelectionVector.new(buf, len)
+    ensure
+      Arrow.keep_alive(inner, self)
     end
 
     # Returns a zero-copy sub-selection covering `[offset, offset + len)`.
@@ -243,6 +264,8 @@ module Arrow
     def to_a : Array(UInt32)
       ptr = indices_ptr
       Array(UInt32).new(@length) { |i| ptr[i] }
+    ensure
+      Arrow.keep_alive(self)
     end
 
     # Retains a new handle sharing the underlying `#indices` buffer.

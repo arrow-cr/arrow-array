@@ -12,18 +12,18 @@ module Arrow
     include ArrayElements(Nil)
 
     getter length : Int32
+    # All-null bitmap, `nil` only for an empty column. It is shared process-wide and costs no
+    # pool memory (see `ValidityBitmap.all_null`).
+    getter validity : ValidityBitmap?
 
     # Creates an all-null column of `length` rows with zero buffer allocations.
     def initialize(@length : Int32)
       raise ArgumentError.new("Negative NullColumnArray length: #{@length}") if @length < 0
+      @validity = ValidityBitmap.all_null(@length) if @length > 0
     end
 
     def data_type : DataType
       DataType.null
-    end
-
-    def validity : ValidityBitmap?
-      nil
     end
 
     def null_count : Int32
@@ -63,6 +63,7 @@ module Arrow
     end
 
     def release : Nil
+      @validity.try(&.release)
     end
   end
 end

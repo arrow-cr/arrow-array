@@ -5,13 +5,19 @@ Off-GC Apache Arrow columnar arrays, builders, `RecordBatch`, late-materializati
 ## Features
 
 - **Flat Columnar Arrays & Builders:**
-  - `Arrow::PrimitiveArray(T)` & `PrimitiveArrayBuilder(T)` with typed aliases (`Int8Array`, `Int16Array`, `Int32Array`, `Int64Array`, `UInt8Array`, `UInt16Array`, `UInt32Array`, `UInt64Array`, `Float32Array`, `Float64Array`) and temporal types (`Date32`, `Timestamp`, `Duration`).
+  - `Arrow::PrimitiveArray(T)` & `PrimitiveArrayBuilder(T)` with typed aliases (`Int8Array`, `Int16Array`, `Int32Array`, `Int64Array`, `UInt8Array`, `UInt16Array`, `UInt32Array`, `UInt64Array`, `Float16Array`, `Float32Array`, `Float64Array`, `Int256Array`). Its `data_type` gives the values their meaning: `Date32`, `Time32`, and `Decimal32` are stored as `Int32`; `Date64`, `Time64`, `Timestamp`, `Duration`, and `Decimal64` as `Int64`; `Decimal256` as `Arrow::Int256`.
+  - `Arrow::Decimal.parse` / `.format` for all decimal widths, `Arrow::Float16` (comparable with every other number), and `Arrow::Int256` with checked arithmetic. `Decimal.to_decimal128`, `.to_decimal256`, `.to_float64` and `.to_storage` convert whole columns between the widths, for scales from -128 to 127.
+  - `Arrow::FixedSizeBinaryArray` & `FixedSizeBinaryArrayBuilder`.
   - `Arrow::BooleanArray` & `BooleanArrayBuilder` (bit-packed with word-accelerated `true_count`).
   - `Arrow::Utf8ViewArray` / `Arrow::BinaryViewArray` & builders (German-style 16-byte `StringView` inline <= 12 bytes + 4-byte prefix).
   - `Arrow::Decimal128Array` & `Decimal128ArrayBuilder` (fixed 16-byte `Int128` decimals with zero-allocation parsing & formatting).
   - `Arrow::IntervalArray` & `IntervalArrayBuilder` (`YearMonth`, `IntervalDayTime`, `IntervalMonthDayNano`).
   - `Arrow::NullColumnArray` (zero-allocation all-null column) and `Arrow::ConstantArray` (O(1)-memory broadcast literal).
-- **Nested & Encoded Arrays:** `Arrow::ListArray` / `ListArrayBuilder`, `Arrow::StructArray` / `StructArrayBuilder`, `Arrow::MapArray` / `MapArrayBuilder`, and `Arrow::DictionaryArray`.
+- **Nested & Encoded Arrays:** `Arrow::ListArray` / `ListArrayBuilder`, `Arrow::StructArray` / `StructArrayBuilder`, `Arrow::MapArray` / `MapArrayBuilder`, `Arrow::FixedSizeListArray`, `Arrow::ListViewArray`, `Arrow::UnionArray` (sparse and dense), `Arrow::RunEndEncodedArray` (each with a builder), and `Arrow::DictionaryArray`.
+- **Growing Blocks:** `Utf8ViewArrayBuilder` and `BinaryViewArrayBuilder` start with 64 KiB blocks and double them up to 16 MiB, so large columns have few data buffers. A fixed `block_size` can be given.
+- **Released Arrays:** Using an array after its `release` raises `Arrow::ReleasedError`; `ensure_readable` asks for that without reading anything.
+- **Validation (`validate!`):** Constructors make O(1) checks. `validate!` checks an array or batch completely, for data from untrusted sources, and raises `Arrow::ValidationError`.
+- **Value Equality (`value_equal?`):** Compares arrays or batches by their logical content, whatever the slices, selections, or encodings. (`==` compares identity.)
 - **Record Batches (`Arrow::RecordBatch`):** Equal-length columnar batches with schema validation, zero-copy `project`, `project_with_schema`, `slice`, optional late-materialization `SelectionVector` (`with_selection`), and optional changelog `ops : Int8Array?`.
 - **Late-Materialization Selection (`Arrow::SelectionVector`):** Contiguous off-GC `UInt32` row index vector built via hardware-CTZ `from_boolean_array`, with `compose` and `selectivity`.
 - **Pull-Based Streaming (`Arrow::BatchStream`):** Ownership-safe `BatchStream` interface with `each_batch`, `collect_batches`, scoped bounded-memory `with_batches` (`BatchCursor` + `LeasedBatch`), `ArrayBatchStream`, and `SingleBatchStream`.
@@ -64,12 +70,32 @@ batch.release
 pool.trim_cache
 ```
 
+### Validation and equality
+
+```crystal
+array = decode_from_somewhere # any Arrow::ColumnArray
+array.validate!               # afterwards, reading it cannot leave its buffers
+array.validate!(values: true) # also UTF-8, decimal precision, nulls in non-nullable children, ...
+
+a = Arrow::Float64Array.from_values([1.0, Float64::NAN])
+b = Arrow::Float64Array.from_values([0.0, 1.0, Float64::NAN]).slice(1, 2)
+a.value_equal?(b)                   # => true
+a.value_equal?(b, nan_equal: false) # => false, as in IEEE 754
+```
+
+NaN equals NaN by default, whatever its bits, so that an array always equals itself. `-0.0` equals `0.0`.
+
+### 64-bit offsets
+
+There is no separate array type for `LargeList` and `LargeListView`. `ListArray.from_large_offsets` and `ListViewArray.from_large` convert their offsets to 32 bits, which always works for a child that fits an array, and raise `ValidationError` otherwise. `Utf8`, `LargeUtf8`, `Binary`, and `LargeBinary` data becomes view arrays.
+
 ## Testing
 
 ```bash
 crystal tool format --check src spec
 crystal spec
 crystal spec -Dexecution_context
+crystal spec --release -Darrow_gc_stress # finds buffers used after they were garbage-collected
 ```
 
 ## License

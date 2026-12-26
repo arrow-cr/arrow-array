@@ -1,7 +1,18 @@
 require "./array"
+require "./decimal"
+require "./float16"
 
 module Arrow
   # Contiguous, 64-byte aligned columnar array for fixed-width primitive types.
+  #
+  # `T` is the physical type and `#data_type` says what the values mean:
+  #
+  # | `T` | default type | other types stored the same way |
+  # |---|---|---|
+  # | `Int32` | `Int32` | `Date32`, `Time32`, `Decimal32` |
+  # | `Int64` | `Int64` | `Date64`, `Time64`, `Timestamp`, `Duration`, `Decimal64` |
+  # | `Int256` | `Decimal256(76, 0)` | |
+  # | other integers, `Float16`, `Float32`, `Float64` | themselves | |
   #
   # Element buffers live off-GC in `AlignedBuffer`, allowing LLVM to
   # auto-vectorize tight `Pointer(T)` loops to NEON/AVX2 SIMD instructions.
@@ -43,6 +54,10 @@ module Arrow
         DataType.float32
       {% elsif T == Float64 %}
         DataType.float64
+      {% elsif T == Float16 %}
+        DataType.float16
+      {% elsif T == Int256 %}
+        DataType.decimal256
       {% else %}
         {% raise "Unsupported PrimitiveArray element type: #{T}" %}
       {% end %}
@@ -132,12 +147,14 @@ module Arrow
     end
 
     # Returns a raw typed pointer to the start of the element buffer.
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def values_ptr : Pointer(T)
       @values.as_ptr(T)
     end
 
     # Returns a zero-copy `Slice(T)` view over all `length` elements (ignoring nulls).
+    # Does not keep the array alive, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def to_slice : Slice(T)
       @values.as_slice(T, @length)
@@ -155,13 +172,38 @@ module Arrow
       null?(i) ? nil : values_ptr[i]
     end
 
+    # Formats the decimal at `index` (`Decimal32`, `Decimal64`, or `Decimal256` arrays) as text,
+    # raising if `index` is out of bounds or null.
+    def format_value(index : Int32) : String
+      format_value?(index) || raise ArgumentError.new("Row #{index} is null in PrimitiveArray")
+    end
+
+    # Formats the decimal at `index` (`Decimal32`, `Decimal64`, or `Decimal256` arrays) as text,
+    # or returns `nil` if it is null.
+    def format_value?(index : Int32) : String?
+      if index < 0 || index >= @length
+        raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")
+      end
+      scale = @data_type.decimal_scale
+      {% if T == Int32 || T == Int64 || T == Int256 %}
+        null?(index) ? nil : Decimal.format(values_ptr[index], scale)
+      {% else %}
+        raise TypeError.new("PrimitiveArray({{T}}) does not store #{@data_type} values")
+      {% end %}
+    end
+
     def each(& : T? ->) : Nil
       ptr = values_ptr
       len = @length
       if v = @validity
+        # The bitmap's pointer is taken once: reading it checks that it is not released.
+        bits = v.buffer.data_ptr
+        bit = v.bit_offset.to_i64
         i = 0
         while i < len
-          yield v.valid?(i) ? ptr[i] : nil
+          valid = ((bits[bit >> 3] >> (bit & 7)) & 1_u8) != 0_u8
+          yield valid ? ptr[i] : nil
+          bit &+= 1
           i &+= 1
         end
       else
@@ -171,15 +213,14 @@ module Arrow
           i &+= 1
         end
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     def to_a : Array(T?)
-      ptr = values_ptr
-      if v = @validity
-        Array(T?).new(@length) { |i| v.valid?(i) ? ptr[i] : nil }
-      else
-        Array(T?).new(@length) { |i| ptr[i] }
-      end
+      result = Array(T?).new(@length)
+      each { |value| result << value }
+      result
     end
 
     def slice(offset : Int32, len : Int32) : PrimitiveArray(T)
@@ -290,6 +331,17 @@ module Arrow
       v = @validity || init_validity(len)
       v.append(false)
       @length = len &+ 1
+    end
+
+    # Parses decimal text with the precision and scale of `#data_type` (`Decimal32`,
+    # `Decimal64`, or `Decimal256`) and appends it.
+    def append_parsed(str : String) : Nil
+      precision = @data_type.decimal_precision
+      {% if T == Int32 || T == Int64 || T == Int256 %}
+        append(Decimal.parse(T, str, precision, @data_type.decimal_scale))
+      {% else %}
+        raise TypeError.new("PrimitiveArrayBuilder({{T}}) does not store #{@data_type} values")
+      {% end %}
     end
 
     # Appends `value` if non-nil, or a null entry otherwise.
@@ -408,4 +460,8 @@ module Arrow
   alias Float32Array = PrimitiveArray(Float32)
   # 64-bit IEEE-754 floating-point columnar array (`PrimitiveArray(Float64)`).
   alias Float64Array = PrimitiveArray(Float64)
+  # 16-bit IEEE-754 floating-point columnar array (`PrimitiveArray(Float16)`).
+  alias Float16Array = PrimitiveArray(Float16)
+  # Columnar array of 256-bit unscaled decimals, `Decimal256` (`PrimitiveArray(Int256)`).
+  alias Int256Array = PrimitiveArray(Int256)
 end

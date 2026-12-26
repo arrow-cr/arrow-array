@@ -64,9 +64,9 @@ module Arrow
             "Column #{@schema[idx].name.inspect} has type #{col.data_type}, schema declares #{@schema[idx].data_type}"
           )
         end
-        if !@schema[idx].nullable? && col.null_count > 0
+        if !@schema[idx].nullable? && col.own_null_count > 0
           raise SchemaError.new(
-            "Non-nullable column #{@schema[idx].name.inspect} contains #{col.null_count} nulls"
+            "Non-nullable column #{@schema[idx].name.inspect} contains #{col.own_null_count} nulls"
           )
         end
       end
@@ -75,7 +75,14 @@ module Arrow
           raise SchemaError.new("Changelog ops array has length #{o.length}, expected #{expected_rows}")
         end
       end
+      @selection.try { |sel| RecordBatch.check_selection!(sel, expected_rows) }
       @physical_row_count = expected_rows
+    end
+
+    protected def self.check_selection!(selection : SelectionVector, rows : Int32) : Nil
+      if row = selection.first_outside(rows)
+        raise IndexOutOfBoundsError.new("Selection index #{row} out of bounds for #{rows} physical rows")
+      end
     end
 
     # Internal fast constructor for already-validated transformations (`retain`,
@@ -205,7 +212,8 @@ module Arrow
     end
 
     # Zero-copy filter attachment. If this batch already carries a
-    # `SelectionVector`, composes `sel` onto it.
+    # `SelectionVector`, composes `sel` onto it. Raises `IndexOutOfBoundsError` if `sel`
+    # refers to rows this batch does not have.
     def with_selection(
       sel : SelectionVector,
       pool : MemoryPool = MemoryPool.default,
@@ -213,6 +221,7 @@ module Arrow
       new_sel = if existing = @selection
                   existing.compose(sel, pool)
                 else
+                  RecordBatch.check_selection!(sel, @physical_row_count)
                   sel.retain
                 end
       new_cols = Array(ColumnArray).new(@columns.size)
