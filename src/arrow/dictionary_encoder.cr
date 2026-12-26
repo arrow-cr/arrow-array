@@ -100,15 +100,35 @@ module Arrow
 
     @[AlwaysInline]
     private def hash_string_view(v_ptr : Pointer(StringView), data_bufs : Array(AlignedBuffer)) : UInt64
-      h = if v_ptr.value.length.to_u32! <= StringView::INLINE_MAX_LEN
-            words = v_ptr.as(Pointer(UInt64))
-            BytesUtil.fast_hash_words(words[0], words[1])
-          else
-            # Checks the view, so that later uses of it need not.
-            bytes = StringView.bytes_at(v_ptr, data_bufs)
-            BytesUtil.fast_hash_bytes(bytes.to_unsafe, bytes.size)
-          end
-      mix64(h)
+      if v_ptr.value.length.to_u32! <= StringView::INLINE_MAX_LEN
+        words = v_ptr.as(Pointer(UInt64))
+        mix_step(mix_step(@@seed ^ words[0]) ^ words[1])
+      else
+        # Checks the view, so that later uses of it need not.
+        bytes = StringView.bytes_at(v_ptr, data_bufs)
+        hash_seeded_bytes(bytes.to_unsafe, bytes.size)
+      end
+    end
+
+    @[AlwaysInline]
+    private def hash_seeded_bytes(ptr : Pointer(UInt8), size : Int32) : UInt64
+      hash = @@seed ^ size.to_u64!
+      while size > 8
+        word = 0_u64
+        ptr.copy_to(pointerof(word).as(Pointer(UInt8)), 8)
+        hash = mix_step(hash ^ word)
+        ptr += 8
+        size &-= 8
+      end
+      word = 0_u64
+      ptr.copy_to(pointerof(word).as(Pointer(UInt8)), size) if size > 0
+      mix_step(hash ^ word)
+    end
+
+    @[AlwaysInline]
+    private def mix_step(word : UInt64) : UInt64
+      product = word.to_u128! &* 0x9E37_79B9_7F4A_7C15_u64
+      (product >> 64).to_u64! ^ product.to_u64! ^ (word >> 32)
     end
 
     @[AlwaysInline]

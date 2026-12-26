@@ -2,6 +2,10 @@
 
 All notable changes to `arrow-array` are documented in this file.
 
+## v1.0.4
+
+- Release v1.0.4: seed string hashing from first word in DictionaryEncoder against hash-DoS (2026-12-26)
+
 ## v1.0.2
 
 - Release v1.0.2: pin internal arrow-cr deps (~> 1.0.2) and fix Opus 5.6 review findings (2026-12-26)
