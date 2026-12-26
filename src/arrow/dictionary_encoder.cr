@@ -61,6 +61,15 @@ module Arrow
     extend self
 
     private FIB_HASH_MULT = 11400714819323198485_u64
+    @@seed : UInt64 = Random::Secure.rand(UInt64) | 1_u64
+
+    @[AlwaysInline]
+    private def mix64(k : UInt64) : UInt64
+      x = k ^ @@seed
+      x = (x ^ (x >> 30)) &* 0xbf58476d1ce4e5b9_u64
+      x = (x ^ (x >> 27)) &* 0x94d049bb133111eb_u64
+      x ^ (x >> 31)
+    end
 
     private struct DictUtf8Slot
       property hash : UInt64
@@ -91,14 +100,15 @@ module Arrow
 
     @[AlwaysInline]
     private def hash_string_view(v_ptr : Pointer(StringView), data_bufs : Array(AlignedBuffer)) : UInt64
-      if v_ptr.value.length.to_u32! <= StringView::INLINE_MAX_LEN
-        words = v_ptr.as(Pointer(UInt64))
-        BytesUtil.fast_hash_words(words[0], words[1])
-      else
-        # Checks the view, so that later uses of it need not.
-        bytes = StringView.bytes_at(v_ptr, data_bufs)
-        BytesUtil.fast_hash_bytes(bytes.to_unsafe, bytes.size)
-      end
+      h = if v_ptr.value.length.to_u32! <= StringView::INLINE_MAX_LEN
+            words = v_ptr.as(Pointer(UInt64))
+            BytesUtil.fast_hash_words(words[0], words[1])
+          else
+            # Checks the view, so that later uses of it need not.
+            bytes = StringView.bytes_at(v_ptr, data_bufs)
+            BytesUtil.fast_hash_bytes(bytes.to_unsafe, bytes.size)
+          end
+      mix64(h)
     end
 
     @[AlwaysInline]
@@ -522,7 +532,7 @@ module Arrow
 
           v = ptr[i]
           k = prim_key_bits(v)
-          slot = ((k &* FIB_HASH_MULT) >> shift).to_i64!
+          slot = (mix64(k) >> shift).to_i64!
           code = 0_u32
 
           loop do
@@ -545,7 +555,7 @@ module Arrow
                 while old_i < cap
                   oe = slots_ptr[old_i]
                   if oe.code_plus_1 != 0_u32
-                    ns = ((oe.key &* FIB_HASH_MULT) >> new_shift).to_i64!
+                    ns = (mix64(oe.key) >> new_shift).to_i64!
                     while new_slots_ptr[ns].code_plus_1 != 0_u32
                       ns = (ns + 1) & new_mask
                     end
@@ -562,7 +572,7 @@ module Arrow
                 shift = new_shift
                 grow_at = (cap * 7) // 10
 
-                slot = ((k &* FIB_HASH_MULT) >> shift).to_i64!
+                slot = (mix64(k) >> shift).to_i64!
                 while slots_ptr[slot].code_plus_1 != 0_u32
                   slot = (slot + 1) & mask
                 end
