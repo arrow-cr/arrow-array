@@ -101,6 +101,15 @@ module Arrow
     # Deterministically releases all underlying off-GC buffers.
     abstract def release : Nil
 
+    # Yields this column array to the block and deterministically releases it when the block exits.
+    def use(& : self -> U) : U forall U
+      begin
+        yield self
+      ensure
+        release
+      end
+    end
+
     # Raises `Arrow::ReleasedError` if this array has been released.
     #
     # Reading a released array does the same. Kernels ask first, before they

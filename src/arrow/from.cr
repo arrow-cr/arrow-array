@@ -41,6 +41,17 @@ module Arrow
       from_typed(items, nil, pool)
     end
 
+    # Scoped block form of `.from`: builds the `ColumnArray`, yields it to the block,
+    # and deterministically releases it when the block exits.
+    def self.from(items : Enumerable(T), pool : MemoryPool = MemoryPool.default, &) forall T
+      col = from_typed(items, nil, pool)
+      begin
+        yield col
+      ensure
+        col.release
+      end
+    end
+
     # :ditto:
     def self.from(items : Enumerable(T), data_type : Nil, pool : MemoryPool = MemoryPool.default) forall T
       from_typed(items, nil, pool)
@@ -53,6 +64,17 @@ module Arrow
     # Raises `Arrow::TypeError` or `Arrow::SchemaError` if `data_type` is incompatible with `T`.
     def self.from(items : Enumerable(T), data_type : DataType, pool : MemoryPool = MemoryPool.default) forall T
       from_typed(items, data_type, pool)
+    end
+
+    # Scoped block form of `.from` with an explicit `data_type`: builds the `ColumnArray`,
+    # yields it to the block, and deterministically releases it when the block exits.
+    def self.from(items : Enumerable(T), data_type : DataType, pool : MemoryPool = MemoryPool.default, &) forall T
+      col = from_typed(items, data_type, pool)
+      begin
+        yield col
+      ensure
+        col.release
+      end
     end
 
     # :nodoc:
@@ -587,6 +609,38 @@ module Arrow
       **columns,
     ) : RecordBatch
       from(columns, pool: pool, schema: schema)
+    end
+
+    # Scoped block form of `.from(columns : NamedTuple)`: builds the `RecordBatch`,
+    # yields it to the block, and deterministically releases it when the block exits.
+    def self.from(
+      columns : NamedTuple,
+      pool : MemoryPool = MemoryPool.default,
+      schema : Schema? = nil,
+      & : RecordBatch -> U
+    ) : U forall U
+      batch = from(columns, pool: pool, schema: schema)
+      begin
+        yield batch
+      ensure
+        batch.release
+      end
+    end
+
+    # Scoped block form of `.from(**columns)`: builds the `RecordBatch`, yields it to
+    # the block, and deterministically releases it when the block exits.
+    def self.from(
+      pool : MemoryPool = MemoryPool.default,
+      schema : Schema? = nil,
+      **columns,
+      & : RecordBatch -> U
+    ) : U forall U
+      batch = from(columns, pool: pool, schema: schema)
+      begin
+        yield batch
+      ensure
+        batch.release
+      end
     end
 
     private def self.enumerable_nullable?(items : Enumerable(E)) : Bool forall E
