@@ -326,5 +326,14 @@ module Arrow
       @selection.try(&.release)
       @ops.try(&.release)
     end
+
+    # Yields this `RecordBatch` to the block and deterministically releases it when the block exits.
+    def use(& : RecordBatch -> U) : U forall U
+      begin
+        yield self
+      ensure
+        release
+      end
+    end
   end
 end

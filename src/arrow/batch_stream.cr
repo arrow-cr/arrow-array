@@ -50,6 +50,26 @@ module Arrow
       end
     end
 
+    # Scoped block form of `#collect_batches`: collects all remaining batches, yields
+    # them to the block, and deterministically releases every batch in an `ensure` block.
+    def collect_batches(& : Array(RecordBatch) -> U) : U forall U
+      batches = collect_batches
+      begin
+        yield batches
+      ensure
+        batches.each(&.release)
+      end
+    end
+
+    # Iterates lazily over every batch as a scoped `LeasedBatch`, releasing each
+    # batch back to its `MemoryPool` *before* pulling the next batch and closing
+    # the stream on exit (normal, `break`, or exception).
+    def each_leased_batch(& : LeasedBatch ->) : Nil
+      with_batches do |cursor|
+        cursor.each { |lease| yield lease }
+      end
+    end
+
     # Opens a scoped `BatchCursor` implementing `Iterator(LeasedBatch)`.
     #
     # Each yielded `LeasedBatch` is valid only until the cursor advances to the
