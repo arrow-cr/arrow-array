@@ -21,6 +21,7 @@ module Arrow
       validity.try(&.validate!)
     end
 
+    # Raises `ValidationError` prefixed with this array's data type.
     protected def invalid!(message : String) : NoReturn
       raise ValidationError.new("#{data_type} array: #{message}")
     end
@@ -35,6 +36,8 @@ module Arrow
       end
     end
 
+    # Verifies that `child` matches the layout declared at `index` in `#data_type`
+    # and recursively validates `child`.
     protected def validate_child!(child : ColumnArray, index : Int32, values : Bool) : Nil
       declared = data_type.child_types.try(&.[index]?)
       unless declared && declared.same_layout?(child.data_type)
@@ -43,12 +46,15 @@ module Arrow
       child.validate!(values)
     end
 
+    # Returns `true` unless the child field at `index` is explicitly declared non-nullable.
     protected def child_nullable?(index : Int32) : Bool
       data_type.child_fields.try(&.[index]?).try(&.nullable?) != false
     end
   end
 
   class PrimitiveArray(T)
+    # Validates the validity bitmap, storage width against `#data_type`, and
+    # (when `values` is `true`) logical value bounds for time, date64, and decimal types.
     def validate!(values : Bool = false) : Nil
       super
       expected = data_type.primitive_byte_width
@@ -56,6 +62,7 @@ module Arrow
       validate_values! if values
     end
 
+    # Checks logical value constraints for time, date64, and decimal primitive arrays.
     private def validate_values! : Nil
       {% if T == Int32 || T == Int64 %}
         case data_type.kind
@@ -86,6 +93,8 @@ module Arrow
   end
 
   class Decimal128Array
+    # Validates the validity bitmap and, when `values` is `true`, verifies that every
+    # non-null unscaled value fits within `#precision` decimal digits.
     def validate!(values : Bool = false) : Nil
       super
       return unless values
@@ -98,6 +107,9 @@ module Arrow
 
   {% for name in %w(Utf8ViewArray BinaryViewArray) %}
     class {{name.id}}
+      # Validates the validity bitmap, every non-null view slot against its data
+      # buffers (bounds, prefix, zero padding), and (when `values` is `true` for
+      # UTF-8 arrays) UTF-8 validity.
       def validate!(values : Bool = false) : Nil
         super
         check_utf8 = values && data_type.string?
@@ -114,6 +126,8 @@ module Arrow
 
   {% for name in %w(ListArray MapArray) %}
     class {{name.id}}
+      # Validates the validity bitmap, child array types and nullability, and
+      # verifies that offsets are in range and monotonically non-decreasing.
       def validate!(values : Bool = false) : Nil
         super
         {% if name == "ListArray" %}
@@ -138,6 +152,8 @@ module Arrow
   {% end %}
 
   class FixedSizeListArray
+    # Validates the validity bitmap, child values array, and (when `values` is `true`)
+    # non-nullability of elements within non-null list rows.
     def validate!(values : Bool = false) : Nil
       super
       validate_child!(@values, 0, values)
@@ -149,6 +165,8 @@ module Arrow
   end
 
   class ListViewArray
+    # Validates the validity bitmap, child values array, per-row offset/size ranges,
+    # and (when `values` is `true`) non-nullability of elements within non-null rows.
     def validate!(values : Bool = false) : Nil
       super
       validate_child!(@values, 0, values)
@@ -162,6 +180,8 @@ module Arrow
   end
 
   class StructArray
+    # Validates the validity bitmap, child count and types, each child array, and
+    # (when `values` is `true`) non-nullability of non-nullable struct fields.
     def validate!(values : Bool = false) : Nil
       super
       declared = data_type.child_types.try(&.size) || 0
@@ -175,6 +195,8 @@ module Arrow
   end
 
   class DictionaryArray
+    # Validates the validity bitmap, keys array, dictionary values array, and checks
+    # that every non-null key indexes within `0...values.length`.
     def validate!(values : Bool = false) : Nil
       super
       @keys.validate!
@@ -191,6 +213,8 @@ module Arrow
   end
 
   class UnionArray
+    # Validates every row's type ID and dense offset, all child arrays, and
+    # (when `values` is `true`) non-nullability of non-nullable member fields.
     def validate!(values : Bool = false) : Nil
       # `validity` is derived from the rows, so they come first.
       @length.times { |i| locate(i) }
@@ -203,6 +227,8 @@ module Arrow
   end
 
   class RunEndEncodedArray
+    # Validates run-ends and values child arrays, verifies run ends contain no nulls
+    # and are strictly increasing, and (when `values` is `true`) checks value nullability.
     def validate!(values : Bool = false) : Nil
       validate_child!(@run_ends, 0, values)
       validate_child!(@values, 1, values)
@@ -218,6 +244,7 @@ module Arrow
   end
 
   class ConstantArray
+    # Delegates validation to the underlying single-element `#value` array.
     def validate!(values : Bool = false) : Nil
       @value.validate!(values)
     end

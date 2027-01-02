@@ -22,6 +22,7 @@ module Arrow
   class RunEndEncodedArray < ColumnArray
     include ComputedValidity
 
+    # Logical `DataType::RunEndEncoded` descriptor for this array.
     getter data_type : DataType
     # Exclusive end of every run, counted from the start of the unsliced array: an
     # `Int16Array`, `Int32Array`, or `Int64Array`. `#run_end` reads them uniformly.
@@ -30,6 +31,7 @@ module Arrow
     getter values : ColumnArray
     # Logical index of this array's first row (non-zero after `#slice`).
     getter offset : Int32
+    # Number of logical rows in this run-end encoded array.
     getter length : Int32
 
     # Buffer of `#run_ends` and the byte width of its elements.
@@ -76,6 +78,7 @@ module Arrow
       find_run(@offset.to_i64 + i)
     end
 
+    # Binary-searches `#run_ends` for the physical run index containing physical `row`.
     private def find_run(row : Int64) : Int32
       # The constructor made sure that the last run ends after `row`.
       low = 0
@@ -121,14 +124,17 @@ module Arrow
       end
     end
 
+    # Returns `true` if the run covering logical row `index` holds a null value.
     def null?(index : Int32) : Bool
       @values.null?(physical_index(index))
     end
 
+    # Returns `true` if the run covering logical row `index` holds a non-null value.
     def valid?(index : Int32) : Bool
       !null?(index)
     end
 
+    # Computes a logical validity bitmap by expanding null runs from `#values`.
     private def compute_validity : ValidityBitmap?
       return nil if @values.null_count == 0
       builder = ValidityBitmapBuilder.new(@length, pool: @run_end_values.pool)
@@ -143,6 +149,8 @@ module Arrow
       end
     end
 
+    # Returns a zero-copy slice of `len` logical rows starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : RunEndEncodedArray
       check_slice!(offset, len)
       new_offset = @offset.to_i64 + offset
@@ -150,10 +158,12 @@ module Arrow
       share(new_offset.to_i32, len)
     end
 
+    # Returns a new handle retaining `#run_ends` and `#values`.
     def retain : RunEndEncodedArray
       share(@offset, @length)
     end
 
+    # Retains `#run_ends` and `#values` to create a shared handle with the given `offset` and `length`.
     private def share(offset : Int32, length : Int32) : RunEndEncodedArray
       Handles.collect do |handles|
         run_ends = handles.add(@run_ends.retain)
@@ -161,6 +171,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases `#run_ends`, `#values`, and any cached computed validity bitmap.
     def release : Nil
       @run_ends.release
       @values.release

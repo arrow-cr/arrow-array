@@ -26,14 +26,19 @@ module Arrow
       new(value < 0 ? -1_i128 : 0_i128, value.to_u128!)
     end
 
+    # The zero value (`0`).
     ZERO = new(0_i128, 0_u128)
-    MIN  = new(Int128::MIN, 0_u128)
-    MAX  = new(Int128::MAX, UInt128::MAX)
+    # Minimum signed 256-bit value (`-2^255`).
+    MIN = new(Int128::MIN, 0_u128)
+    # Maximum signed 256-bit value (`2^255 - 1`).
+    MAX = new(Int128::MAX, UInt128::MAX)
 
+    # Returns zero (`0`).
     def self.zero : Int256
       new(0_i128, 0_u128)
     end
 
+    # Precomputed table of `10^0..10^76` as `Int256`.
     private POW10 = begin
       powers = Array(Int256).new(77)
       power = new(0_i128, 1_u128)
@@ -77,25 +82,30 @@ module Arrow
       end
     end
 
+    # Returns `true` if this value is strictly less than zero.
     @[AlwaysInline]
     def negative? : Bool
       @hi < 0
     end
 
+    # Returns `true` if this value is equal to zero.
     @[AlwaysInline]
     def zero? : Bool
       @hi == 0 && @lo == 0
     end
 
+    # Returns `true` if `self` and `other` have identical high and low 128-bit halves.
     @[AlwaysInline]
     def ==(other : Int256) : Bool
       @hi == other.hi && @lo == other.lo
     end
 
+    # Returns `true` if `self` equals the primitive integer `other`.
     def ==(other : Int::Primitive) : Bool
       self == Int256.new(other)
     end
 
+    # Compares `self` with `other`, returning `-1`, `0`, or `1`.
     @[AlwaysInline]
     def <=>(other : Int256) : Int32
       cmp = @hi <=> other.hi
@@ -214,10 +224,12 @@ module Arrow
       negative? ? -value : value
     end
 
+    # Writes the base-10 string representation of this integer to `io`.
     def to_s(io : IO) : Nil
       io << Decimal.format(self, 0)
     end
 
+    # Writes a developer-facing base-10 representation of this integer to `io`.
     def inspect(io : IO) : Nil
       to_s(io)
     end
@@ -240,6 +252,7 @@ module Arrow
       (negative? ? wrapping_negate : self).limbs
     end
 
+    # Reconstructs an `Int256` from four little-endian unsigned 64-bit limbs.
     protected def self.from_limbs(limbs : StaticArray(UInt64, 4)) : Int256
       new(
         ((limbs[3].to_u128 << 64) | limbs[2]).to_i128!,
@@ -247,6 +260,8 @@ module Arrow
       )
     end
 
+    # Reconstructs a signed `Int256` from unsigned magnitude `limbs` and `negative` sign,
+    # raising `OverflowError` if the result does not fit in signed 256-bit two's complement.
     protected def self.from_magnitude(limbs : StaticArray(UInt64, 4), negative : Bool) : Int256
       value = from_limbs(limbs)
       value = value.wrapping_negate if negative
@@ -358,6 +373,7 @@ module Arrow
       shift == 0 ? self : mul_pow10(Int256.new(1), shift, half_up)
     end
 
+    # Returns `true` if `rest >= unit / 2` (for half-up decimal rounding).
     protected def self.half?(rest : StaticArray(UInt64, 4), unit : Int256) : Bool
       value = from_limbs(rest)
       value >= unit &- value
@@ -394,11 +410,13 @@ module Arrow
       end
     end
 
+    # Compares two unsigned 256-bit values represented as 4 little-endian `UInt64` limbs.
     protected def self.compare_limbs(a : StaticArray(UInt64, 4), b : StaticArray(UInt64, 4)) : Int32
       3.downto(0) { |i| return a[i] < b[i] ? -1 : 1 if a[i] != b[i] }
       0
     end
 
+    # Computes wrapping unsigned subtraction `a - b` on 4 little-endian `UInt64` limbs.
     protected def self.subtract_limbs(a : StaticArray(UInt64, 4), b : StaticArray(UInt64, 4)) : StaticArray(UInt64, 4)
       borrow = 0_u64
       StaticArray(UInt64, 4).new do |i|
@@ -477,6 +495,7 @@ module Arrow
       rest
     end
 
+    # Shifts `limb` left by `shift` bits, pulling the top `shift` bits of `below` into the low bits.
     @[AlwaysInline]
     private def self.shift_limb(limb : UInt64, below : UInt64, shift : Int32) : UInt64
       shift == 0 ? limb : (limb << shift) | (below >> (64 - shift))

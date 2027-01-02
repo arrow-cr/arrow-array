@@ -208,6 +208,7 @@ module Arrow
       batch.slice(offset, len)
     end
 
+    # Expires this lease and releases the underlying `RecordBatch` if still active.
     protected def expire : Nil
       if b = @batch
         @batch = nil
@@ -237,6 +238,9 @@ module Arrow
       @stream.schema
     end
 
+    # Expires the previously leased batch (if any), pulls the next batch from the
+    # underlying stream, and yields it as a new `LeasedBatch`, or returns `stop`
+    # and closes the stream at end-of-stream.
     def next : LeasedBatch | Iterator::Stop
       return stop if @closed
       if cur = @current
@@ -253,6 +257,7 @@ module Arrow
       lease
     end
 
+    # Expires any currently leased batch and closes the underlying `BatchStream`.
     protected def close : Nil
       return if @closed
       @closed = true
@@ -272,6 +277,7 @@ module Arrow
   class ArrayBatchStream
     include BatchStream
 
+    # Schema shared by every `RecordBatch` in this stream.
     getter schema : Schema
 
     @batches : Array(RecordBatch?)
@@ -296,6 +302,7 @@ module Arrow
       end
     end
 
+    # Returns the next owned `RecordBatch` from the backing array, or `nil` when exhausted.
     def next_batch : RecordBatch?
       return nil if @closed
       if @index < @batches.size
@@ -308,6 +315,7 @@ module Arrow
       nil
     end
 
+    # Drains and returns all remaining unconsumed batches without releasing them.
     def collect_batches : Array(RecordBatch)
       drain_remaining_batches
     end
@@ -330,6 +338,7 @@ module Arrow
       remaining
     end
 
+    # Releases all unconsumed batches and marks this stream as closed.
     def close : Nil
       return if @closed
       @closed = true
@@ -349,6 +358,7 @@ module Arrow
   class SingleBatchStream
     include BatchStream
 
+    # Schema of the single `RecordBatch` yielded by this stream.
     getter schema : Schema
 
     @batch : RecordBatch?
@@ -358,6 +368,7 @@ module Arrow
     def initialize(@schema : Schema, @batch : RecordBatch? = nil)
     end
 
+    # Returns the owned `RecordBatch` on the first call, or `nil` thereafter.
     def next_batch : RecordBatch?
       return nil if @closed
       if b = @batch
@@ -368,6 +379,7 @@ module Arrow
       nil
     end
 
+    # Releases the held `RecordBatch` if it has not yet been consumed.
     def close : Nil
       return if @closed
       @closed = true

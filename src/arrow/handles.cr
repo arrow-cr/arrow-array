@@ -7,6 +7,7 @@ module Arrow
   class Handles
     @held = [] of AlignedBuffer | ValidityBitmap | ColumnArray
 
+    # Yields a fresh `Handles` guard, releasing every handle registered via `#add` if the block raises.
     def self.collect(& : Handles -> T) : T forall T
       handles = new
       begin
@@ -17,11 +18,13 @@ module Arrow
       end
     end
 
+    # Registers `handle` (if non-nil) for rollback release on error and returns it.
     def add(handle : T) : T forall T
       @held << handle unless handle.nil?
       handle
     end
 
+    # Releases all registered handles and clears the internal list.
     def release : Nil
       @held.each(&.release)
       @held.clear

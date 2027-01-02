@@ -261,6 +261,7 @@ module Arrow
       SelectionVector.new(@indices.slice(offset.to_i64 * elem_size, len.to_i64 * elem_size), len)
     end
 
+    # Materializes all selected `UInt32` row indices into a Crystal `Array(UInt32)`.
     def to_a : Array(UInt32)
       ptr = indices_ptr
       Array(UInt32).new(@length) { |i| ptr[i] }

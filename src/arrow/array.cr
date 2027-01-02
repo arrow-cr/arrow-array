@@ -9,16 +9,21 @@ module Arrow
   module ArrayElements(T)
     include Indexable(T)
 
+    # Returns the number of elements in this collection (delegates to `#length`).
     @[AlwaysInline]
     def size : Int32
       length
     end
 
+    # Returns the element at `index`, supporting negative indices.
+    # Raises `Arrow::IndexOutOfBoundsError` if `index` is out of bounds.
     @[AlwaysInline]
     def [](index : Int) : T
       fetch(index) { raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{length}") }
     end
 
+    # Hashes this collection by object identity rather than element contents so
+    # hashing a released off-GC array never dereferences freed memory.
     def hash(hasher)
       hasher.reference(self)
     end
@@ -137,11 +142,14 @@ module Arrow
       end
     end
 
+    # Raises `Arrow::IndexOutOfBoundsError` unless `0 <= index < length`.
     protected def check_index!(index : Int32) : Nil
       return if 0 <= index < length
       raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{length}")
     end
 
+    # Raises `Arrow::IndexOutOfBoundsError` unless `[offset, offset + len)` lies
+    # within `0...length`.
     protected def check_slice!(offset : Int32, len : Int32) : Nil
       return if offset >= 0 && len >= 0 && offset.to_i64 + len <= length
       raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len}) out of bounds for length #{length}")

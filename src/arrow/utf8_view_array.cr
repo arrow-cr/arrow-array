@@ -143,6 +143,7 @@ module Arrow
       end
     end
 
+    # Performs an unaligned load of type `T` from `ptr`.
     @[AlwaysInline]
     private def self.word_at(type : T.class, ptr : Pointer(UInt8)) : T forall T
       word = T.zero
@@ -150,6 +151,7 @@ module Arrow
       word
     end
 
+    # Raises `Arrow::IndexOutOfBoundsError` describing why `view` falls outside `buffers`.
     @[NoInline]
     private def self.raise_out_of_bounds(view : StringView, buffers : Array(AlignedBuffer)) : NoReturn
       index = view.buffer_index
@@ -216,9 +218,12 @@ module Arrow
     getter views : AlignedBuffer
     # Out-of-line off-GC UTF-8 payload blocks referenced by views longer than 12 bytes.
     getter data_buffers : Array(AlignedBuffer)
+    # Optional null-validity bitmap (`nil` when all elements are valid).
     getter validity : ValidityBitmap?
+    # Number of logical string elements in this array.
     getter length : Int32
 
+    # Returns `Arrow::DataType.utf8_view`.
     def data_type : DataType
       DataType.utf8_view
     end
@@ -316,6 +321,7 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Materializes all elements into an `Array(String?)`.
     def to_a : Array(String?)
       if v = @validity
         Array(String?).new(@length) { |i| v.valid?(i) ? String.new(raw_bytes(i)) : nil }
@@ -326,6 +332,8 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Returns a zero-copy slice of `len` elements starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : Utf8ViewArray
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
@@ -346,6 +354,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying view and data buffers (increments refcounts).
     def retain : Utf8ViewArray
       ret_views = @views.retain
       retained_data = Array(AlignedBuffer).new(@data_buffers.size)
@@ -362,6 +371,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases the view buffer, all data buffers, and the optional validity bitmap.
     def release : Nil
       @views.release
       @data_buffers.each(&.release)
@@ -589,6 +599,7 @@ module Arrow
       @length = 0
     end
 
+    # Lazily allocates the validity bitmap builder and backfills `prior_valid` valid bits.
     @[NoInline]
     private def init_validity(prior_valid : Int32) : ValidityBitmapBuilder
       cap = Math.max(@views_cap, prior_valid + 1)
@@ -598,6 +609,7 @@ module Arrow
       v
     end
 
+    # Grows the `StringView` slot allocation to hold at least `needed` views.
     @[NoInline]
     private def grow_views(needed : Int64) : Nil
       if needed > Int32::MAX
@@ -620,6 +632,7 @@ module Arrow
       @views_cap = Math.min(alloc.capacity // elem_size, Int32::MAX.to_i64).to_i32
     end
 
+    # Seals the current out-of-line data block and allocates a new one holding at least `needed` bytes.
     @[NoInline]
     private def rotate_block(needed : Int32) : Nil
       if cur = @block_alloc

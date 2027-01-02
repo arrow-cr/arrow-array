@@ -15,10 +15,13 @@ module Arrow
   class FixedSizeBinaryArray < ColumnArray
     include ArrayElements(Bytes?)
 
+    # Logical `DataType::FixedSizeBinary(byte_width)` descriptor for this array.
     getter data_type : DataType
     # Buffer of `length * byte_width` bytes.
     getter values : AlignedBuffer
+    # Optional null-validity bitmap (`nil` when all elements are valid).
     getter validity : ValidityBitmap?
+    # Number of logical elements in this array.
     getter length : Int32
     # Number of bytes in each value.
     getter byte_width : Int32
@@ -74,6 +77,7 @@ module Arrow
       !null?(index) && raw_bytes(index) == target
     end
 
+    # Materializes an owned `Bytes` copy at `index`, or returns `nil` if null.
     @[AlwaysInline]
     def unsafe_fetch(index : Int) : Bytes?
       i = index.to_i32!
@@ -82,6 +86,8 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Returns a zero-copy slice of `len` elements starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : FixedSizeBinaryArray
       check_slice!(offset, len)
       Handles.collect do |handles|
@@ -90,6 +96,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying value buffer and validity bitmap (increments refcounts).
     def retain : FixedSizeBinaryArray
       Handles.collect do |handles|
         values = handles.add(@values.retain)
@@ -97,6 +104,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases the underlying value buffer and optional validity bitmap.
     def release : Nil
       @values.release
       @validity.try(&.release)
