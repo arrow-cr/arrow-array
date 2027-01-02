@@ -120,6 +120,7 @@ module Arrow
       end
     end
 
+    # Converts each element of numeric `column` to `Float64` and writes it to `target`.
     private def self.write_float64(column : ColumnArray, target : Pointer(Float64)) : Nil
       raise TypeError.new("Cannot convert #{column.data_type} to Float64") if column.data_type.temporal?
       scale = column.data_type.scale.try(&.to_i32) || 0
@@ -148,6 +149,8 @@ module Arrow
       Arrow.keep_alive(column)
     end
 
+    # Allocates a widened buffer of type `W`, copies all elements from `column`,
+    # and yields the new buffer and retained validity bitmap to build the target array.
     private def self.widen(column : ColumnArray, type : W.class, pool : MemoryPool, & : AlignedBuffer, ValidityBitmap? -> C) : C forall W, C
       Handles.collect do |handles|
         buffer = handles.add(AlignedBuffer.allocate(column.length.to_i64 * sizeof(W), pool: pool))
@@ -167,6 +170,7 @@ module Arrow
       Arrow.keep_alive(column)
     end
 
+    # Widens each element in `values` into `target` of wider integer type `W`.
     private def self.widen_values(values : Slice(T), target : Pointer(W)) : Nil forall T, W
       source = values.to_unsafe
       i = 0
@@ -176,6 +180,7 @@ module Arrow
       end
     end
 
+    # Dispatches narrowing from `Decimal128Array` or `Int256Array` into target storage type `N`.
     private def self.narrow(
       column : ColumnArray, type : N.class, result : DataType, pool : MemoryPool, & : Int32 ->
     ) : ColumnArray? forall N
@@ -189,8 +194,11 @@ module Arrow
       Arrow.keep_alive(column)
     end
 
+    # Precomputed signed `Int128` precision bounds `10^0..10^38` for narrowing checks.
     private POW10_U128_LIMITS = StaticArray(Int128, 39).new { |i| Decimal128Array::POW10_U128[i].to_i128! }
 
+    # Copies `values` into storage type `N`, yielding the first out-of-range valid row
+    # (and returning `nil`) if any non-null element exceeds `limit`.
     private def self.narrow_values(
       column : ColumnArray, values : Slice(T), limit : T, type : N.class, result : DataType, pool : MemoryPool, & : Int32 ->
     ) : ColumnArray? forall T, N
@@ -234,6 +242,7 @@ module Arrow
       end
     end
 
+    # Truncates or sign-extends `value` to target unscaled integer type `N`.
     @[AlwaysInline]
     private def self.low_bits(value : T, type : N.class) : N forall T, N
       {% if N == Int256 && T == Int256 %}

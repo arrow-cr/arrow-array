@@ -128,6 +128,7 @@ module Arrow
       magnitude < pow10(0_u128, Math.min(precision, 38)) ? {neg, magnitude} : nil
     end
 
+    # Returns the human-readable decimal type name for unscaled storage type `T`.
     private def self.decimal_name(type : T.class) : String forall T
       {% if T == Int32 %}
         "Decimal32"
@@ -163,6 +164,7 @@ module Arrow
       pos
     end
 
+    # Formats the ASCII digit slice at `digits_ptr` with sign `neg` and decimal `scale`.
     private def self.layout(neg : Bool, digits_ptr : Pointer(UInt8), num_digits : Int32, scale : Int) : String
       sc = scale.to_i32
       if sc == 0
@@ -233,21 +235,25 @@ module Arrow
       end
     end
 
+    # Returns `10 ** exponent` as `UInt128` via lookup table.
     @[AlwaysInline]
     private def self.pow10(zero : UInt128, exponent : Int32) : UInt128
       Decimal128Array::POW10_U128.unsafe_fetch(exponent)
     end
 
+    # Returns `10 ** exponent` as `Int256`.
     @[AlwaysInline]
     private def self.pow10(zero : Int256, exponent : Int32) : Int256
       Int256.pow10(exponent)
     end
 
+    # Multiplies `mag` by 10 and adds decimal `digit` (unchecked `UInt128` arithmetic).
     @[AlwaysInline]
     private def self.shift_in(mag : UInt128, digit : UInt8) : UInt128
       mag &* 10_u128 &+ digit
     end
 
+    # Multiplies `mag` by 10 and adds decimal `digit` for `Int256`.
     @[AlwaysInline]
     private def self.shift_in(mag : Int256, digit : UInt8) : Int256
       mag.times_ten_plus(digit)
@@ -389,6 +395,7 @@ module Arrow
       {neg, mag}
     end
 
+    # Returns `true` if `b` is an ASCII whitespace byte (`' '`, `\t`..`\r`).
     @[AlwaysInline]
     private def self.ascii_whitespace?(b : UInt8) : Bool
       b == 0x20_u8 || (b >= 0x09_u8 && b <= 0x0D_u8)

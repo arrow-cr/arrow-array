@@ -20,6 +20,7 @@ module Arrow
   # end
   # ```
   class Arena
+    # Union of built-in off-GC Arrow handle types tracked without closure allocation.
     private alias NativeHandle = AlignedBuffer | ValidityBitmap | ColumnArray | RecordBatch | SelectionVector
 
     # Backing `MemoryPool` used for allocations made via this arena.

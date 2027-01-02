@@ -15,10 +15,13 @@ module Arrow
   # vectors.release
   # ```
   class FixedSizeListArray < ColumnArray
+    # Logical `DataType::FixedSizeList` descriptor for this array.
     getter data_type : DataType
     # Child array with at least `length * list_size` elements, the first belonging to row 0.
     getter values : ColumnArray
+    # Optional null-validity bitmap (`nil` when all list rows are valid).
     getter validity : ValidityBitmap?
+    # Number of logical list rows in this array.
     getter length : Int32
     # Number of elements in every row.
     getter list_size : Int32
@@ -71,6 +74,8 @@ module Arrow
       null?(i) ? nil : list_slice(i)
     end
 
+    # Returns a zero-copy slice of `len` list rows starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : FixedSizeListArray
       check_slice!(offset, len)
       Handles.collect do |handles|
@@ -79,6 +84,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying child array and validity bitmap (increments refcounts).
     def retain : FixedSizeListArray
       Handles.collect do |handles|
         values = handles.add(@values.retain)
@@ -86,6 +92,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases the child values array and optional validity bitmap.
     def release : Nil
       @values.release
       @validity.try(&.release)
@@ -120,6 +127,7 @@ module Arrow
       append(false)
     end
 
+    # Appends a validity bit and increments the row count, checking for `Int32::MAX` overflow.
     private def append(valid : Bool) : Nil
       raise OverflowError.new("FixedSizeListArrayBuilder length exceeds Int32::MAX") if @length == Int32::MAX
       @validity.append(valid)
@@ -158,6 +166,7 @@ module Arrow
   # views.release
   # ```
   class ListViewArray < ColumnArray
+    # Logical `DataType::ListView` descriptor for this array.
     getter data_type : DataType
     # `Int32` buffer with the index in `#values` of each row's first element.
     getter offsets : AlignedBuffer
@@ -165,7 +174,9 @@ module Arrow
     getter sizes : AlignedBuffer
     # Child array holding the elements of all rows.
     getter values : ColumnArray
+    # Optional null-validity bitmap (`nil` when all list-view rows are valid).
     getter validity : ValidityBitmap?
+    # Number of logical list-view rows in this array.
     getter length : Int32
 
     # Takes ownership of all handles. The ranges are checked when they are read; call
@@ -288,6 +299,8 @@ module Arrow
       end
     end
 
+    # Returns a zero-copy slice of `len` rows starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : ListViewArray
       check_slice!(offset, len)
       Handles.collect do |handles|
@@ -299,6 +312,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying buffers and child values array (increments refcounts).
     def retain : ListViewArray
       Handles.collect do |handles|
         ListViewArray.new(
@@ -308,6 +322,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases offsets, sizes, child values, and optional validity bitmap.
     def release : Nil
       @offsets.release
       @sizes.release
@@ -360,6 +375,7 @@ module Arrow
       push(0, 0, false)
     end
 
+    # Atomically reserves capacity and appends an `(offset, size, valid)` entry.
     private def push(offset : Int32, size : Int32, valid : Bool) : Nil
       # Growing may raise: do that before changing anything, so a failed append can be retried.
       @offsets.ensure_capacity(1)

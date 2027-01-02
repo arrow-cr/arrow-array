@@ -19,6 +19,7 @@ module Arrow
       new(bits: bits)
     end
 
+    # Creates a `Float16` directly from its raw IEEE 754 binary16 bit pattern.
     protected def initialize(*, @bits : UInt16)
     end
 
@@ -43,6 +44,7 @@ module Arrow
       new(bits: sign | bits)
     end
 
+    # Returns positive zero (`0.0`).
     def self.zero : Float16
       new(bits: 0_u16)
     end
@@ -65,22 +67,27 @@ module Arrow
       to_f32.to_f64
     end
 
+    # Alias for `#to_f64`.
     def to_f : Float64
       to_f64
     end
 
+    # Returns `true` if this half-precision value is NaN.
     def nan? : Bool
       (@bits & 0x7FFF) > 0x7C00
     end
 
+    # Returns `true` if this half-precision value is positive or negative infinity.
     def infinite? : Bool
       (@bits & 0x7FFF) == 0x7C00
     end
 
+    # Returns `true` if this half-precision value is neither infinite nor NaN.
     def finite? : Bool
       (@bits & 0x7FFF) < 0x7C00
     end
 
+    # Returns the negation of this half-precision value (flips the sign bit).
     def - : Float16
       Float16.new(bits: @bits ^ 0x8000)
     end
@@ -105,14 +112,17 @@ module Arrow
       to_f32 <=> other
     end
 
+    # Appends this value's `Float32` hash to `hasher`.
     def hash(hasher)
       to_f32.hash(hasher)
     end
 
+    # Writes the decimal representation of this value to `io`.
     def to_s(io : IO) : Nil
       to_f32.to_s(io)
     end
 
+    # Writes a developer-facing representation of this value to `io`.
     def inspect(io : IO) : Nil
       to_s(io)
     end

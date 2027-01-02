@@ -60,9 +60,11 @@ module Arrow
   module DictionaryEncoder
     extend self
 
+    # 64-bit Fibonacci hashing multiplier (`floor(2^64 / phi)`).
     private FIB_HASH_MULT = 11400714819323198485_u64
     @@seed : UInt64 = Random::Secure.rand(UInt64) | 1_u64
 
+    # Seeded SplitMix64 finalizer for hashing 64-bit primitive keys.
     @[AlwaysInline]
     private def mix64(k : UInt64) : UInt64
       x = k ^ @@seed
@@ -71,24 +73,35 @@ module Arrow
       x ^ (x >> 31)
     end
 
+    # Open-addressed hash table slot for UTF-8 dictionary encoding.
     private struct DictUtf8Slot
+      # Seeded 64-bit hash of the string entry.
       property hash : UInt64
+      # 1-based dictionary code (`0` indicates an empty slot).
       property code_plus_1 : UInt32
+      # Byte length of the string entry for fast rejection before byte comparison.
       property slen : Int32
 
+      # Creates a `DictUtf8Slot` with the given hash, 1-based code, and byte length.
       def initialize(@hash : UInt64 = 0_u64, @code_plus_1 : UInt32 = 0_u32, @slen : Int32 = 0)
       end
     end
 
+    # Open-addressed hash table slot for primitive dictionary encoding.
     private struct DictPrimSlot
+      # Raw bitwise `UInt64` representation of the primitive key.
       property key : UInt64
+      # 1-based dictionary code (`0` indicates an empty slot).
       property code_plus_1 : UInt32
+      # Explicit 4-byte padding for 16-byte slot alignment.
       property _pad : UInt32
 
+      # Creates a `DictPrimSlot` with the given bitwise key and 1-based code.
       def initialize(@key : UInt64 = 0_u64, @code_plus_1 : UInt32 = 0_u32, @_pad : UInt32 = 0_u32)
       end
     end
 
+    # Returns the smallest power-of-two exponent (>= 4, i.e. 16 slots) whose capacity >= `min_cap`.
     @[AlwaysInline]
     private def next_pow2_log2(min_cap : Int32) : Int32
       log2 = 4 # minimum 16 slots
@@ -98,6 +111,7 @@ module Arrow
       log2
     end
 
+    # Computes a seeded 64-bit hash for the `StringView` at `v_ptr`.
     @[AlwaysInline]
     private def hash_string_view(v_ptr : Pointer(StringView), data_bufs : Array(AlignedBuffer)) : UInt64
       if v_ptr.value.length.to_u32! <= StringView::INLINE_MAX_LEN
@@ -110,6 +124,7 @@ module Arrow
       end
     end
 
+    # Computes a seeded 64-bit hash over `size` bytes starting at `ptr`.
     @[AlwaysInline]
     private def hash_seeded_bytes(ptr : Pointer(UInt8), size : Int32) : UInt64
       hash = @@seed ^ size.to_u64!
@@ -125,12 +140,14 @@ module Arrow
       mix_step(hash ^ word)
     end
 
+    # Single 128-bit multiply-xorshift mixing step for string hashing.
     @[AlwaysInline]
     private def mix_step(word : UInt64) : UInt64
       product = word.to_u128! &* 0x9E37_79B9_7F4A_7C15_u64
       (product >> 64).to_u64! ^ product.to_u64! ^ (word >> 32)
     end
 
+    # Extracts the raw bitwise `UInt64` representation of primitive value `v`.
     @[AlwaysInline]
     private def prim_key_bits(v : T) : UInt64 forall T
       {% if T == Int8 %}
@@ -169,6 +186,7 @@ module Arrow
       Math.max(Math.max(max_unique_ratio, 0.85), 1.0 - sample_n / (4.0 * max_unique))
     end
 
+    # Stack-allocated 1024-slot pre-probe that quickly rejects high-cardinality UTF-8 columns.
     private def high_cardinality_utf8_probe?(
       col : Utf8ViewArray,
       effective_max_unique : Int32,
@@ -221,6 +239,7 @@ module Arrow
       Arrow.keep_alive(col)
     end
 
+    # Stack-allocated 1024-slot pre-probe that quickly rejects high-cardinality primitive columns.
     private def high_cardinality_prim_probe?(
       col : PrimitiveArray(T),
       effective_max_unique : Int32,

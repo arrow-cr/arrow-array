@@ -79,6 +79,7 @@ module Arrow
       @physical_row_count = expected_rows
     end
 
+    # Raises `Arrow::IndexOutOfBoundsError` if any index in `selection` is >= `rows`.
     protected def self.check_selection!(selection : SelectionVector, rows : Int32) : Nil
       if row = selection.first_outside(rows)
         raise IndexOutOfBoundsError.new("Selection index #{row} out of bounds for #{rows} physical rows")

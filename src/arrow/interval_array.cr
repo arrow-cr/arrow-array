@@ -45,15 +45,18 @@ module Arrow
       IntervalMonthDayNano.new(0_i32, @days, @milliseconds.to_i64 * 1_000_000_i64)
     end
 
+    # Returns `true` if both `days` and `milliseconds` are equal.
     def ==(other : IntervalDayTime) : Bool
       @days == other.days && @milliseconds == other.milliseconds
     end
 
+    # Lexicographical comparison by `(days, milliseconds)`.
     def <=>(other : IntervalDayTime) : Int32
       cmp = @days <=> other.days
       cmp != 0 ? cmp : (@milliseconds <=> other.milliseconds)
     end
 
+    # Writes a human-readable representation (`"<days>d <milliseconds>ms"`) to `io`.
     def to_s(io : IO) : Nil
       io << @days << "d " << @milliseconds << "ms"
     end
@@ -110,10 +113,12 @@ module Arrow
       IntervalMonthDayNano.new(0_i32 &- @months, 0_i32 &- @days, 0_i64 &- @nanoseconds)
     end
 
+    # Returns `true` if `months`, `days`, and `nanoseconds` are all equal.
     def ==(other : IntervalMonthDayNano) : Bool
       @months == other.months && @days == other.days && @nanoseconds == other.nanoseconds
     end
 
+    # Lexicographical comparison by `(months, days, nanoseconds)`.
     def <=>(other : IntervalMonthDayNano) : Int32
       cmp = @months <=> other.months
       return cmp if cmp != 0
@@ -122,6 +127,7 @@ module Arrow
       @nanoseconds <=> other.nanoseconds
     end
 
+    # Writes a human-readable representation (`"<months>m <days>d <nanoseconds>ns"`) to `io`.
     def to_s(io : IO) : Nil
       io << @months << "m " << @days << "d " << @nanoseconds << "ns"
     end
@@ -145,10 +151,13 @@ module Arrow
   class IntervalArray < ColumnArray
     include ArrayElements(IntervalMonthDayNano?)
 
+    # Logical `DataType::Interval(unit)` descriptor for this array.
     getter data_type : DataType
     # Backing 64-byte aligned buffer holding `length` contiguous interval payloads.
     getter values : AlignedBuffer
+    # Optional null-validity bitmap (`nil` when all elements are valid).
     getter validity : ValidityBitmap?
+    # Number of logical elements in this array.
     getter length : Int32
 
     # Returns the `IntervalUnit` (`YearMonth`, `DayTime`, or `MonthDayNano`) of this array.
@@ -395,6 +404,7 @@ module Arrow
       end
     end
 
+    # Materializes all elements into an `Array(IntervalMonthDayNano?)`.
     def to_a : Array(IntervalMonthDayNano?)
       v = @validity
       case unit
@@ -424,6 +434,8 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Returns a zero-copy slice of `len` elements starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : IntervalArray
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
@@ -441,6 +453,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying value buffer and validity bitmap (increments refcounts).
     def retain : IntervalArray
       ret_vals = @values.retain
       ret_valid : ValidityBitmap? = nil
@@ -454,11 +467,13 @@ module Arrow
       end
     end
 
+    # Deterministically releases the underlying value buffer and optional validity bitmap.
     def release : Nil
       @values.release
       @validity.try(&.release)
     end
 
+    # Raises `Arrow::IndexOutOfBoundsError` unless `0 <= index < @length`.
     private def check_bounds!(index : Int32) : Nil
       if index < 0 || index >= @length
         raise IndexOutOfBoundsError.new("Index #{index} out of bounds for length #{@length}")

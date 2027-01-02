@@ -63,6 +63,7 @@ module Arrow
   # :nodoc:
   # Compares ranges of arrays whose types are known to have the same layout.
   struct ArrayEquality
+    # Creates an equality helper with the given NaN comparison semantics.
     def initialize(@nan_equal : Bool)
     end
 
@@ -89,6 +90,7 @@ module Arrow
       Arrow.keep_alive(a, b)
     end
 
+    # Returns `true` if `count` elements starting at `a[i]` and `b[j]` are value-equal.
     def ranges_equal?(a : ColumnArray, i : Int32, b : ColumnArray, j : Int32, count : Int32) : Bool
       return true if count == 0
       if a.is_a?(ConstantArray) || b.is_a?(ConstantArray)
@@ -164,10 +166,12 @@ module Arrow
       Arrow.keep_alive(a, b)
     end
 
+    # Compares `count` raw values of type `T` byte-for-byte via `memcmp`.
     private def bytes_equal?(a : Pointer(T), b : Pointer(T), count : Int) : Bool forall T
       AlignedLibC.memcmp(a.as(Void*), b.as(Void*), count.to_u64 * sizeof(T)) == 0
     end
 
+    # Compares `count` floating-point values, respecting `@nan_equal`.
     private def floats_equal?(a : Pointer(T), b : Pointer(T), count : Int32) : Bool forall T
       count.times do |k|
         x = a[k]
@@ -177,6 +181,7 @@ module Arrow
       true
     end
 
+    # Compares `count` list or list-view elements starting at `a[i]` and `b[j]`.
     private def lists_equal?(a : L, i : Int32, b : L, j : Int32, count : Int32) : Bool forall L
       count.times.all? { |k| elements_equal?(a.values, a.value_range(i + k), b.values, b.value_range(j + k)) }
     end
@@ -187,6 +192,7 @@ module Arrow
       size == other[1] - other[0] && ranges_equal?(a, range[0], b, other[0], size)
     end
 
+    # Compares ranges when at least one side is a `ConstantArray`.
     private def constants_equal?(a : ColumnArray, i : Int32, b : ColumnArray, j : Int32, count : Int32) : Bool
       if a.is_a?(ConstantArray) && b.is_a?(ConstantArray)
         return ranges_equal?(a.value, 0, b.value, 0, 1)
@@ -200,6 +206,7 @@ module Arrow
       end
     end
 
+    # Compares `count` elements of two `UnionArray`s by type ID and located child value.
     private def unions_equal?(a : UnionArray, i : Int32, b : UnionArray, j : Int32, count : Int32) : Bool
       count.times.all? do |k|
         next false unless a.type_id(i + k) == b.type_id(j + k)
@@ -209,6 +216,7 @@ module Arrow
       end
     end
 
+    # Compares `count` elements of two `RunEndEncodedArray`s by stepping across overlapping runs.
     private def runs_equal?(a : RunEndEncodedArray, i : Int32, b : RunEndEncodedArray, j : Int32, count : Int32) : Bool
       done = 0
       a_run = a.physical_index(i)
@@ -227,6 +235,7 @@ module Arrow
       true
     end
 
+    # Compares `count` elements of two `DictionaryArray`s by resolving dictionary values.
     private def dictionaries_equal?(a : DictionaryArray, i : Int32, b : DictionaryArray, j : Int32, count : Int32) : Bool
       # With equal dictionaries, equal keys settle a row without looking at the values.
       # Finding out takes one pass over them, which only pays off for enough rows.

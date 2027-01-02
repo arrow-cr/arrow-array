@@ -22,14 +22,17 @@ module Arrow
   # list.release
   # ```
   class ListArray < ColumnArray
+    # Logical `DataType::List` descriptor for this array.
     getter data_type : DataType
     # Off-GC `Int32` offset buffer of length `>= offset + length + 1`.
     getter offsets : AlignedBuffer
     # Flat child `ColumnArray` storing concatenated list elements.
     getter values : ColumnArray
+    # Optional null-validity bitmap (`nil` when all list rows are valid).
     getter validity : ValidityBitmap?
     # Starting logical row offset into `#offsets` (non-zero after `#slice`).
     getter offset : Int32
+    # Number of logical list rows in this array.
     getter length : Int32
 
     # Wraps `offsets`, child `values`, and optional `validity` into a `ListArray`.
@@ -152,6 +155,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying offsets, values, and validity bitmap (increments refcounts).
     def retain : ListArray
       ret_offsets = @offsets.retain
       ret_values : ColumnArray? = nil
@@ -168,6 +172,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases the offsets buffer, child values array, and optional validity bitmap.
     def release : Nil
       @offsets.release
       @values.release
@@ -411,6 +416,7 @@ module Arrow
       @current_offset = 0
     end
 
+    # Lazily allocates the validity bitmap builder and backfills `prior_valid` valid bits.
     @[NoInline]
     private def init_validity(prior_valid : Int32) : ValidityBitmapBuilder
       cap = Math.max(@off_cap, prior_valid + 1)
@@ -420,6 +426,7 @@ module Arrow
       v
     end
 
+    # Grows the `Int32` offsets buffer to hold at least `needed` offset entries.
     @[NoInline]
     private def grow_offsets(needed : Int64) : Nil
       if needed > Int32::MAX
@@ -458,12 +465,15 @@ module Arrow
   # st.release
   # ```
   class StructArray < ColumnArray
+    # Logical `DataType::Struct` descriptor for this array.
     getter data_type : DataType
     # Ordered list of struct child field names.
     getter field_names : Array(String)
     # Ordered list of owned equal-length child `ColumnArray`s.
     getter children : Array(ColumnArray)
+    # Optional struct-level null-validity bitmap (`nil` when all struct rows are valid).
     getter validity : ValidityBitmap?
+    # Number of logical struct rows in this array.
     getter length : Int32
 
     @name_to_index : Hash(String, Int32)
@@ -546,6 +556,8 @@ module Arrow
       @children[idx]
     end
 
+    # Returns a zero-copy slice of `len` struct rows starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : StructArray
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new(
@@ -572,6 +584,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle retaining all child arrays and the optional validity bitmap.
     def retain : StructArray
       retained_children = Array(ColumnArray).new(@children.size)
       ret_valid : ValidityBitmap? = nil
@@ -593,6 +606,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases all child arrays and the optional validity bitmap.
     def release : Nil
       @children.each(&.release)
       @validity.try(&.release)
@@ -681,14 +695,17 @@ module Arrow
   # map.release
   # ```
   class MapArray < ColumnArray
+    # Logical `DataType::Map` descriptor for this array.
     getter data_type : DataType
     # Off-GC `Int32` offset buffer of length `>= offset + length + 1`.
     getter offsets : AlignedBuffer
     # Flat 2-field `StructArray<key, value>` holding concatenated map entries.
     getter entries : StructArray
+    # Optional null-validity bitmap (`nil` when all map rows are valid).
     getter validity : ValidityBitmap?
     # Starting logical row offset into `#offsets` (non-zero after `#slice`).
     getter offset : Int32
+    # Number of logical map rows in this array.
     getter length : Int32
 
     # Wraps `offsets`, 2-field `entries` struct array, and optional `validity` into a `MapArray`.
@@ -797,6 +814,8 @@ module Arrow
       values.slice(s, e - s)
     end
 
+    # Returns a zero-copy slice of `len` map rows starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : MapArray
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new(
@@ -821,6 +840,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle retaining offsets, entries, and the optional validity bitmap.
     def retain : MapArray
       ret_offsets = @offsets.retain
       ret_entries : StructArray? = nil
@@ -837,6 +857,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases the offsets buffer, entries struct array, and optional validity bitmap.
     def release : Nil
       @offsets.release
       @entries.release
@@ -955,11 +976,13 @@ module Arrow
   # raw.release
   # ```
   class DictionaryArray < ColumnArray
+    # Logical `DataType::Dictionary` descriptor for this array.
     getter data_type : DataType
     # Dense `Int32Array` of dictionary indices (one per logical row).
     getter keys : Int32Array
     # Deduplicated dictionary value `ColumnArray` indexed by `#keys`.
     getter values : ColumnArray
+    # Optional key-level null-validity bitmap (`nil` when no key is null).
     getter validity : ValidityBitmap?
 
     # Creates a `DictionaryArray` from `keys`, dictionary `values`, and optional `validity`.
@@ -1001,6 +1024,7 @@ module Arrow
     )
     end
 
+    # Returns the number of logical rows in this dictionary array (`keys.length`).
     def length : Int32
       @keys.length
     end
@@ -1228,6 +1252,8 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Returns a zero-copy slice of `len` rows starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : DictionaryArray
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > length.to_i64
         raise IndexOutOfBoundsError.new(
@@ -1254,6 +1280,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle retaining keys, dictionary values, and the optional validity bitmap.
     def retain : DictionaryArray
       ret_keys = @keys.retain
       ret_values : ColumnArray? = nil
@@ -1275,6 +1302,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases keys, dictionary values, and the optional validity bitmap.
     def release : Nil
       @keys.release
       @values.release

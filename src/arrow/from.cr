@@ -369,6 +369,7 @@ module Arrow
       {% end %}
     end
 
+    # Builds a non-null `Interval(DayTime)` array from an enumerable of `IntervalDayTime`.
     private def self.from_day_time_values(items : Enumerable(IntervalDayTime), pool : MemoryPool) : IntervalArray
       arr = items.is_a?(::Array(IntervalDayTime)) ? items : items.to_a
       len = arr.size
@@ -385,6 +386,7 @@ module Arrow
       end
     end
 
+    # Builds a non-null `Interval(MonthDayNano)` array from an enumerable of `IntervalMonthDayNano`.
     private def self.from_month_day_nano_values(items : Enumerable(IntervalMonthDayNano), pool : MemoryPool) : IntervalArray
       arr = items.is_a?(::Array(IntervalMonthDayNano)) ? items : items.to_a
       len = arr.size
@@ -401,6 +403,7 @@ module Arrow
       end
     end
 
+    # Converts a Crystal `Time` into the raw `Int64` tick count for a `Timestamp` or `Date64` type.
     private def self.time_to_i64(time : Time, data_type : DataType) : Int64
       case data_type.kind
       when .timestamp?
@@ -417,6 +420,7 @@ module Arrow
       end
     end
 
+    # Builds a non-null `Int64Array` with `Timestamp` or `Date64` type from `Time` values.
     private def self.from_times(items : Enumerable(Time), data_type : DataType, pool : MemoryPool) : Int64Array
       unless data_type.kind.timestamp? || data_type.kind.date64?
         raise TypeError.new("Cannot build #{data_type} from Enumerable(Time)")
@@ -434,6 +438,7 @@ module Arrow
       end
     end
 
+    # Builds a nullable `Int64Array` with `Timestamp` or `Date64` type from `Time?` values.
     private def self.from_nullable_times(items : Enumerable(Time?), data_type : DataType, pool : MemoryPool) : Int64Array
       unless data_type.kind.timestamp? || data_type.kind.date64?
         raise TypeError.new("Cannot build #{data_type} from Enumerable(Time?)")
@@ -463,6 +468,7 @@ module Arrow
       end
     end
 
+    # Converts a Crystal `Time::Span` into the raw `Int64` count for the given `TimeUnit`.
     private def self.span_to_i64(span : Time::Span, unit : TimeUnit) : Int64
       case unit
       when .second?      then span.to_i.to_i64
@@ -472,6 +478,7 @@ module Arrow
       end
     end
 
+    # Builds a non-null `Int64Array` with `Duration` type from `Time::Span` values.
     private def self.from_spans(items : Enumerable(Time::Span), data_type : DataType, pool : MemoryPool) : Int64Array
       unless data_type.kind.duration?
         raise TypeError.new("Cannot build #{data_type} from Enumerable(Time::Span)")
@@ -490,6 +497,7 @@ module Arrow
       end
     end
 
+    # Builds a nullable `Int64Array` with `Duration` type from `Time::Span?` values.
     private def self.from_nullable_spans(items : Enumerable(Time::Span?), data_type : DataType, pool : MemoryPool) : Int64Array
       unless data_type.kind.duration?
         raise TypeError.new("Cannot build #{data_type} from Enumerable(Time::Span?)")
@@ -643,6 +651,7 @@ module Arrow
       end
     end
 
+    # Returns `true` if `Nil` is included in the compile-time element type `E` of `items`.
     private def self.enumerable_nullable?(items : Enumerable(E)) : Bool forall E
       {% if E == Nil %}
         true

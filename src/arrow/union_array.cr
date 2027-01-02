@@ -6,9 +6,12 @@ module Arrow
   # arrays. It is computed when first asked for and kept until the array is released.
   module ComputedValidity
     # :nodoc:
+    # Boxed holder for the lazily computed validity bitmap so it can be published via `Atomic`.
     class Result
+      # Cached validity bitmap (`nil` when no row is null).
       getter bitmap : ValidityBitmap?
 
+      # Wraps `bitmap` for atomic publication.
       def initialize(@bitmap : ValidityBitmap?)
       end
     end
@@ -29,6 +32,7 @@ module Arrow
       existing.try(&.bitmap)
     end
 
+    # Releases the cached computed validity bitmap if one was materialized.
     private def release_computed_validity : Nil
       @computed_validity.get(:acquire).try(&.bitmap).try(&.release)
     end
@@ -61,6 +65,7 @@ module Arrow
   class UnionArray < ColumnArray
     include ComputedValidity
 
+    # Logical `DataType::Union` descriptor for this array.
     getter data_type : DataType
     # `Int8` buffer with the type id of every row.
     getter type_ids : AlignedBuffer
@@ -68,6 +73,7 @@ module Arrow
     getter offsets : AlignedBuffer?
     # One array per member, in `data_type.child_fields` order.
     getter children : Array(ColumnArray)
+    # Number of logical rows in this union array.
     getter length : Int32
     # Layout of the children.
     getter mode : UnionMode
@@ -161,15 +167,18 @@ module Arrow
       {child, row}
     end
 
+    # Returns `true` if the child element selected by row `index` is null.
     def null?(index : Int32) : Bool
       child, row = locate(index)
       child.null?(row)
     end
 
+    # Returns `true` if the child element selected by row `index` is non-null.
     def valid?(index : Int32) : Bool
       !null?(index)
     end
 
+    # Computes a logical validity bitmap across all union rows by querying each row's child.
     private def compute_validity : ValidityBitmap?
       return nil if @children.none? { |child| child.null_count > 0 }
       builder = ValidityBitmapBuilder.new(@length, pool: @type_ids.pool)
@@ -182,6 +191,8 @@ module Arrow
       end
     end
 
+    # Returns a zero-copy slice of `len` rows starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : UnionArray
       check_slice!(offset, len)
       Handles.collect do |handles|
@@ -192,6 +203,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle retaining type IDs, optional offsets, and all child arrays.
     def retain : UnionArray
       Handles.collect do |handles|
         ids = handles.add(@type_ids.retain)
@@ -201,6 +213,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases type IDs, optional offsets, all child arrays, and any cached validity bitmap.
     def release : Nil
       @type_ids.release
       @offsets.try(&.release)

@@ -15,9 +15,12 @@ module Arrow
 
     # Bit-packed `ValidityBitmap` storing the boolean values (`1` = `true`, `0` = `false`).
     getter values : ValidityBitmap
+    # Optional null-validity bitmap (`nil` when all elements are valid).
     getter validity : ValidityBitmap?
+    # Number of logical boolean elements in this array.
     getter length : Int32
 
+    # Returns `Arrow::DataType.boolean`.
     def data_type : DataType
       DataType.boolean
     end
@@ -88,6 +91,7 @@ module Arrow
       @values.valid?(index)
     end
 
+    # Returns the nullable boolean value at `index` without bounds checking.
     @[AlwaysInline]
     def unsafe_fetch(index : Int) : Bool?
       i = index.to_i32!
@@ -152,6 +156,7 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Materializes all elements into an `Array(Bool?)`.
     def to_a : Array(Bool?)
       vals = @values
       if v = @validity
@@ -161,6 +166,8 @@ module Arrow
       end
     end
 
+    # Returns a zero-copy slice of `len` elements starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : BooleanArray
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
@@ -177,6 +184,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying bitmaps (increments refcounts).
     def retain : BooleanArray
       ret_vals = @values.retain
       ret_valid : ValidityBitmap? = nil
@@ -190,6 +198,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases the values bitmap and optional validity bitmap.
     def release : Nil
       @values.release
       @validity.try(&.release)
@@ -306,6 +315,7 @@ module Arrow
       @capacity_bits = 0_i64
     end
 
+    # Lazily allocates the validity bitmap builder and backfills `prior_valid` valid bits.
     @[NoInline]
     private def init_validity(prior_valid : Int32) : ValidityBitmapBuilder
       cap = Math.max(@capacity_bits.to_i32, prior_valid + 1)
@@ -315,6 +325,7 @@ module Arrow
       v
     end
 
+    # Grows the bit-packed values buffer to hold at least `needed_bits` bits.
     @[NoInline]
     private def grow_values(needed_bits : Int64) : Nil
       if needed_bits > Int32::MAX

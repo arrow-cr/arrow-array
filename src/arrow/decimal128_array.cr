@@ -29,10 +29,13 @@ module Arrow
       v
     end
 
+    # Logical `DataType::Decimal128(precision, scale)` descriptor for this array.
     getter data_type : DataType
     # Backing 64-byte aligned buffer holding `length` contiguous `Int128` unscaled values.
     getter values : AlignedBuffer
+    # Optional null-validity bitmap (`nil` when all elements are valid).
     getter validity : ValidityBitmap?
+    # Number of logical elements in this array.
     getter length : Int32
 
     # Returns the total decimal precision (`1..38`) of this array.
@@ -185,6 +188,7 @@ module Arrow
       Decimal128Array.format_i128(values_ptr[index], scale)
     end
 
+    # Materializes all unscaled elements into an `Array(Int128?)`.
     def to_a : Array(Int128?)
       ptr = values_ptr
       if v = @validity
@@ -196,6 +200,8 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Returns a zero-copy slice of `len` elements starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : Decimal128Array
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
@@ -212,6 +218,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying value buffer and validity bitmap (increments refcounts).
     def retain : Decimal128Array
       ret_vals = @values.retain
       ret_valid : ValidityBitmap? = nil
@@ -225,6 +232,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases the underlying value buffer and optional validity bitmap.
     def release : Nil
       @values.release
       @validity.try(&.release)

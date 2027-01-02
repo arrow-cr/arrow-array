@@ -26,10 +26,13 @@ module Arrow
   class PrimitiveArray(T) < ColumnArray
     include ArrayElements(T?)
 
+    # Logical `Arrow::DataType` for this primitive array (e.g. `Int32`, `Date32`, `Timestamp`).
     getter data_type : DataType
     # Backing 64-byte aligned buffer holding `length` contiguous elements of type `T`.
     getter values : AlignedBuffer
+    # Optional null-validity bitmap (`nil` when all elements are valid).
     getter validity : ValidityBitmap?
+    # Number of logical elements in this array.
     getter length : Int32
 
     # Returns the canonical `DataType` corresponding to element type `T`.
@@ -137,6 +140,8 @@ module Arrow
       end
     end
 
+    # Internal fast constructor skipping buffer/validity length validation for
+    # already-checked `slice`, `retain`, and builder `finish` paths.
     protected def initialize(
       *,
       unchecked_values @values : AlignedBuffer,
@@ -166,6 +171,7 @@ module Arrow
       values_ptr[index]
     end
 
+    # Returns the nullable element at `index` without bounds checking.
     @[AlwaysInline]
     def unsafe_fetch(index : Int) : T?
       i = index.to_i32!
@@ -192,6 +198,7 @@ module Arrow
       {% end %}
     end
 
+    # Iterates over every logical element in this array, yielding `T` or `nil` for null slots.
     def each(& : T? ->) : Nil
       ptr = values_ptr
       len = @length
@@ -217,12 +224,15 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Materializes all elements into an `Array(T?)`.
     def to_a : Array(T?)
       result = Array(T?).new(@length)
       each { |value| result << value }
       result
     end
 
+    # Returns a zero-copy slice of `len` elements starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : PrimitiveArray(T)
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
@@ -244,6 +254,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying value buffer and validity bitmap (increments refcounts).
     def retain : PrimitiveArray(T)
       ret_vals = @values.retain
       if v = @validity
@@ -261,6 +272,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases the underlying value buffer and optional validity bitmap.
     def release : Nil
       @values.release
       @validity.try(&.release)
@@ -402,6 +414,7 @@ module Arrow
       @length = 0
     end
 
+    # Lazily allocates the validity bitmap builder and backfills `prior_valid` valid bits.
     @[NoInline]
     private def init_validity(prior_valid : Int32) : ValidityBitmapBuilder
       cap = Math.max(@capacity, prior_valid + 1)
@@ -411,6 +424,7 @@ module Arrow
       v
     end
 
+    # Grows the underlying `RawAllocation` to hold at least `needed` elements of type `T`.
     @[NoInline]
     private def grow(needed : Int64) : Nil
       if needed > Int32::MAX

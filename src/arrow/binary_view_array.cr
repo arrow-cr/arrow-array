@@ -26,9 +26,12 @@ module Arrow
     getter views : AlignedBuffer
     # Out-of-line off-GC data blocks referenced by views longer than 12 bytes.
     getter data_buffers : Array(AlignedBuffer)
+    # Optional null-validity bitmap (`nil` when all elements are valid).
     getter validity : ValidityBitmap?
+    # Number of logical elements in this array.
     getter length : Int32
 
+    # Returns `Arrow::DataType.binary_view`.
     def data_type : DataType
       DataType.binary_view
     end
@@ -126,6 +129,7 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Materializes all elements into an `Array(Bytes?)` of owned byte copies.
     def to_a : Array(Bytes?)
       if v = @validity
         Array(Bytes?).new(@length) { |i| v.valid?(i) ? raw_bytes(i).dup : nil }
@@ -136,6 +140,8 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Returns a zero-copy slice of `len` elements starting at `offset`.
+    # Caller is responsible for calling `#release` on the returned array.
     def slice(offset : Int32, len : Int32) : BinaryViewArray
       if offset < 0 || len < 0 || offset.to_i64 + len.to_i64 > @length.to_i64
         raise IndexOutOfBoundsError.new("Slice [#{offset}, #{offset.to_i64 + len.to_i64}) out of bounds for length #{@length}")
@@ -156,6 +162,7 @@ module Arrow
       end
     end
 
+    # Returns a new handle sharing the underlying view and data buffers (increments refcounts).
     def retain : BinaryViewArray
       ret_views = @views.retain
       retained_data = Array(AlignedBuffer).new(@data_buffers.size)
@@ -172,6 +179,7 @@ module Arrow
       end
     end
 
+    # Deterministically releases the view buffer, all data buffers, and the optional validity bitmap.
     def release : Nil
       @views.release
       @data_buffers.each(&.release)

@@ -65,6 +65,7 @@ module Arrow
       bytes.memcmp(@data[index] + offset, 4) == 0 ? nil : "has a prefix that differs from the data"
     end
 
+    # Returns `true` if all `count` views starting at `views` have valid padding, bounds, and prefixes.
     private def valid?(views : Pointer(StringView), count : Int64) : Bool
       words = views.as(Pointer(UInt32))
       shortest, longest = lengths(words, count)
@@ -140,6 +141,7 @@ module Arrow
       true
     end
 
+    # Performs an unaligned 4-byte load of a `UInt32` prefix from `source`.
     @[AlwaysInline]
     private def load(source : Pointer(UInt8)) : UInt32
       value = uninitialized UInt32
