@@ -1,12 +1,13 @@
 require "./utf8_view_array"
 
 module Arrow
+  # :nodoc:
+  #
   # Checks string and binary views received from elsewhere. Views are compared and hashed as
   # whole words, so beyond lying inside their data buffer they need the right prefix, and
   # zeros behind short values.
   #
   # Works without branches on the lengths, which are unpredictable in most columns.
-  # :nodoc:
   struct ViewCheck
     # Rows checked at a time.
     private CHUNK = 512
